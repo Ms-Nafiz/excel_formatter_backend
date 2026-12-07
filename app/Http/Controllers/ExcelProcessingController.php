@@ -2,9 +2,12 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\EasyEBillingVerificationRequiredException;
 use App\Models\ProcessedFile;
+use App\Services\EasyEBillingService;
 use App\Services\ExcelFormattingService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -13,10 +16,14 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 class ExcelProcessingController extends Controller
 {
     protected ExcelFormattingService $formattingService;
+    protected EasyEBillingService $easyEBillingService;
 
-    public function __construct(ExcelFormattingService $formattingService)
-    {
+    public function __construct(
+        ExcelFormattingService $formattingService,
+        EasyEBillingService $easyEBillingService
+    ) {
         $this->formattingService = $formattingService;
+        $this->easyEBillingService = $easyEBillingService;
     }
 
     /**
@@ -104,6 +111,211 @@ class ExcelProcessingController extends Controller
 
             return response()->json([
                 'message' => 'Failed to process Excel file: ' . $e->getMessage(),
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Direct Fetch & Process from EasyEBilling area_wise_customer_list
+     * Auto-calculates Previous Due & Discount using user formula:
+     * Discount = (Monthly Rent + Previous Due) - Total Due
+     */
+    public function syncFromEasyEBilling(Request $request)
+    {
+        @ini_set('memory_limit', '1024M');
+        @set_time_limit(300);
+
+        $user = $request->user();
+        $billingMonth = trim((string)$request->input('billing_month'));
+        if (empty($billingMonth)) {
+            $billingMonth = \Carbon\Carbon::now()->format('F Y');
+        }
+
+        $connectedBy = (string)$request->input('connected_by', '-1');
+        $countryId = (string)$request->input('country_id', 'BD');
+
+        // Extract custom sort rules if provided by user
+        $options = [];
+        $rawSortRules = $request->input('sort_rules');
+        if (is_string($rawSortRules)) {
+            $rawSortRules = json_decode($rawSortRules, true);
+        }
+        if (!empty($rawSortRules) && is_array($rawSortRules)) {
+            $options['sort_rules'] = $rawSortRules;
+        }
+
+        try {
+            // Step 1: Fetch raw records from EasyEBilling
+            $customers = $this->easyEBillingService->fetchAreaWiseCustomerList($countryId, $connectedBy);
+            if (empty($customers)) {
+                return response()->json([
+                    'message' => 'EasyEBilling থেকে কোনো গ্রাহকের তথ্য পাওয়া যায়নি। অনুগ্রহ করে EasyEBilling ক্রেডেনশিয়াল ও কানেকশন চেক করুন।',
+                ], 422);
+            }
+
+            // Step 2: Build intermediate spreadsheet with formula-calculated Previous Due and Discount
+            $spreadsheet = new Spreadsheet();
+            $sheet = $spreadsheet->getActiveSheet();
+            $sheet->setTitle('Raw Data');
+
+            $headers = [
+                'Name',
+                'ID',
+                'Address',
+                'Monthly Rent',
+                'Previous Due',
+                'Advance',
+                'Collection Amount',
+                'Total Due',
+                'Entry Dt.',
+                'Connected By',
+                'Discount',
+                'Customer Type',
+                'Category',
+                'Status',
+                'Identification No',
+                'Mobile',
+            ];
+            $sheet->fromArray([$headers], null, 'A1');
+
+            $rows = [];
+            foreach ($customers as $item) {
+                $name = (string)($item['name'] ?? $item['user_name'] ?? '');
+                $cusId = (string)($item['id'] ?? $item['c_id'] ?? '');
+                $address = (string)($item['address'] ?? '');
+                $monthlyRent = (float)($item['monthly_rent'] ?? 0);
+                $totalDue = (float)($item['total_due'] ?? 0);
+                $advance = (float)($item['advance'] ?? 0);
+                $collections = (float)($item['collections'] ?? 0);
+                $easyDue = (float)($item['due'] ?? 0);
+
+                // User Rule 1: Previous Due
+                // "jodi monthly rent er cheye total valo boro hoy tahole je amount ta beshi hobe seta previous dies er ghore jabe"
+                $previousDue = $easyDue;
+                if ($previousDue <= 0 && $totalDue > $monthlyRent) {
+                    $previousDue = $totalDue - $monthlyRent;
+                }
+
+                // Discount: Fetch exact ID-matched discount from /all_customer when available
+                if (array_key_exists('all_customer_discount', $item)) {
+                    $discount = (float)$item['all_customer_discount'];
+                } else {
+                    $discount = (float)($item['discount'] ?? 0);
+                }
+
+                $entryDate = (string)($item['entry_date'] ?? '');
+                $connectedByName = (string)($item['connected_by'] ?? '');
+                $customerType = !empty($item['customer_type']) ? ucfirst(strtolower(trim($item['customer_type']))) : 'Analog';
+                
+                // Status: 1 = Active, 0 = Inactive
+                $rawStatus = (string)($item['status'] ?? '1');
+                $status = ($rawStatus === '0' || strtolower($rawStatus) === 'inactive') ? 'Inactive' : 'Active';
+
+                $identificationNo = (string)($item['identification_no'] ?? '');
+                $mobile = (string)($item['mobile'] ?? '');
+
+                $category = 'Army';
+                if (stripos($address, 'civil') !== false || stripos($name, 'civil') !== false) {
+                    $category = 'Civil';
+                }
+
+                $rows[] = [
+                    $name,
+                    $cusId,
+                    $address,
+                    $monthlyRent,
+                    $previousDue,
+                    $advance,
+                    $collections,
+                    $totalDue,
+                    $entryDate,
+                    $connectedByName,
+                    $discount,
+                    $customerType,
+                    $category,
+                    $status,
+                    $identificationNo,
+                    $mobile,
+                ];
+            }
+
+            $sheet->fromArray($rows, null, 'A2');
+
+            // Save temporary raw Excel file
+            $tempDir = storage_path('app/temp');
+            if (!is_dir($tempDir)) {
+                mkdir($tempDir, 0755, true);
+            }
+            $tempRawPath = $tempDir . '/easyebilling_raw_' . uniqid() . '.xlsx';
+            $writer = new Xlsx($spreadsheet);
+            $writer->setPreCalculateFormulas(false);
+            $writer->save($tempRawPath);
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet, $sheet, $rows);
+
+            // Step 3: Run through full automated formatting & sorting engine
+            $originalName = 'EasyEBilling_' . Str::slug($billingMonth, '_') . '.xlsx';
+            $timestamp = time();
+            $meaningfulBase = $this->generateMeaningfulFileName($originalName, $billingMonth);
+            $storedName = pathinfo($meaningfulBase, PATHINFO_FILENAME) . '_' . $timestamp . '.xlsx';
+
+            Storage::disk('public')->makeDirectory('processed');
+            $outputStoragePath = 'processed/' . $storedName;
+            $fullOutputPath = Storage::disk('public')->path($outputStoragePath);
+
+            $stats = $this->formattingService->processFile($tempRawPath, $fullOutputPath, $options);
+            $fileSize = Storage::disk('public')->size($outputStoragePath);
+
+            // Create ProcessedFile database record
+            $record = ProcessedFile::create([
+                'user_id' => $user->id,
+                'original_name' => 'EasyEBilling ' . $billingMonth,
+                'billing_month' => $billingMonth,
+                'stored_name' => $storedName,
+                'file_path' => $outputStoragePath,
+                'row_count' => $stats['row_count'],
+                'file_size' => $fileSize,
+                'status' => 'completed',
+                'formatting_options' => array_merge($stats, [
+                    'source' => 'EasyEBilling Direct Sync',
+                    'total_fetched' => count($customers),
+                ]),
+            ]);
+
+            // Step 4: Synchronize rows into high-speed customer database with billing_month tag
+            $this->formattingService->syncDatabaseRecordsFromExcelFile($record->id, $fullOutputPath, $billingMonth);
+
+            // Clean up temporary raw file
+            @unlink($tempRawPath);
+
+            return response()->json([
+                'message' => 'EasyEBilling থেকে সফলভাবে ' . count($customers) . ' জন গ্রাহকের ডাটা সিঙ্ক, ডিসকাউন্ট ক্যালকুলেশন ও ৩-শিট এক্সেল রিপোর্ট তৈরি সম্পন্ন হয়েছে!',
+                'data' => $record,
+                'meaningful_name' => $meaningfulBase,
+                'download_url' => $record->download_url,
+                'stats' => $stats,
+            ], 200);
+
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            if (isset($tempRawPath) && file_exists($tempRawPath)) {
+                @unlink($tempRawPath);
+            }
+
+            return response()->json([
+                'success' => false,
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+            ], 428);
+        } catch (\Throwable $e) {
+            Log::error('EasyEBilling Sync Error: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
+            if (isset($tempRawPath) && file_exists($tempRawPath)) {
+                @unlink($tempRawPath);
+            }
+
+            return response()->json([
+                'message' => 'EasyEBilling থেকে সিঙ্ক ব্যর্থ হয়েছে: ' . $e->getMessage(),
                 'error' => $e->getMessage(),
             ], 500);
         }
@@ -470,9 +682,13 @@ class ExcelProcessingController extends Controller
             if ($dbRecords->count() > 0) {
                 $analogStats = [];
                 $digitalStats = [];
+                $areaStats = [];
+                $analogAreaStats = [];
+                $digitalAreaStats = [];
 
                 foreach ($dbRecords as $rec) {
                     $collectorName = $rec->collector_name ?: 'Unassigned / Unmapped';
+                    $areaName = trim((string)$rec->area_name) ?: 'Unassigned / Unmapped Area';
                     $customerType = $rec->customer_type ?: 'Analog';
                     $rent = (float) $rec->monthly_rent;
                     $adv = (float) $rec->advance;
@@ -509,10 +725,61 @@ class ExcelProcessingController extends Controller
                     $targetArr[$collectorName]['sum_of_actual_bill'] += $actualBill;
                     $targetArr[$collectorName]['sum_of_50'] += $fiftyPercent;
                     $targetArr[$collectorName]['sum_of_target'] += $target;
+
+                    // Overall Area Stats
+                    if (!isset($areaStats[$areaName])) {
+                        $areaStats[$areaName] = [
+                            'area_name' => $areaName,
+                            'collector_name' => $collectorName,
+                            'count_of_id' => 0,
+                            'sum_of_rent' => 0.0,
+                            'sum_of_due' => 0.0,
+                            'sum_of_advnc' => 0.0,
+                            'sum_of_actual_bill' => 0.0,
+                            'sum_of_50' => 0.0,
+                            'sum_of_target' => 0.0,
+                        ];
+                    }
+                    $areaStats[$areaName]['count_of_id']++;
+                    $areaStats[$areaName]['sum_of_rent'] += $rent;
+                    $areaStats[$areaName]['sum_of_due'] += $dues;
+                    $areaStats[$areaName]['sum_of_advnc'] += $effectiveAdv;
+                    $areaStats[$areaName]['sum_of_actual_bill'] += $actualBill;
+                    $areaStats[$areaName]['sum_of_50'] += $fiftyPercent;
+                    $areaStats[$areaName]['sum_of_target'] += $target;
+
+                    // Area Stats by Customer Type (Analog vs Digital)
+                    $targetAreaArr = &$analogAreaStats;
+                    if ($isDigital) {
+                        $targetAreaArr = &$digitalAreaStats;
+                    }
+                    if (!isset($targetAreaArr[$areaName])) {
+                        $targetAreaArr[$areaName] = [
+                            'area_name' => $areaName,
+                            'collector_name' => $collectorName,
+                            'count_of_id' => 0,
+                            'sum_of_rent' => 0.0,
+                            'sum_of_due' => 0.0,
+                            'sum_of_advnc' => 0.0,
+                            'sum_of_actual_bill' => 0.0,
+                            'sum_of_50' => 0.0,
+                            'sum_of_target' => 0.0,
+                        ];
+                    }
+                    $targetAreaArr[$areaName]['count_of_id']++;
+                    $targetAreaArr[$areaName]['sum_of_rent'] += $rent;
+                    $targetAreaArr[$areaName]['sum_of_due'] += $dues;
+                    $targetAreaArr[$areaName]['sum_of_advnc'] += $effectiveAdv;
+                    $targetAreaArr[$areaName]['sum_of_actual_bill'] += $actualBill;
+                    $targetAreaArr[$areaName]['sum_of_50'] += $fiftyPercent;
+                    $targetAreaArr[$areaName]['sum_of_target'] += $target;
                 }
 
                 ksort($analogStats);
                 ksort($digitalStats);
+                ksort($areaStats);
+                ksort($analogAreaStats);
+                ksort($digitalAreaStats);
 
                 $fileName = null;
                 $downloadUrl = null;
@@ -539,6 +806,9 @@ class ExcelProcessingController extends Controller
                         'month_label' => "Target for the month of {$requestedMonth}",
                         'analog_stats' => array_values($analogStats),
                         'digital_stats' => array_values($digitalStats),
+                        'area_stats' => array_values($areaStats),
+                        'analog_area_stats' => array_values($analogAreaStats),
+                        'digital_area_stats' => array_values($digitalAreaStats),
                     ],
                 ], 200);
             }
@@ -555,6 +825,9 @@ class ExcelProcessingController extends Controller
                     'month_label' => "Target for the month of {$monthTitle}",
                     'analog_stats' => [],
                     'digital_stats' => [],
+                    'area_stats' => [],
+                    'analog_area_stats' => [],
+                    'digital_area_stats' => [],
                 ],
             ], 200);
         }
@@ -1309,6 +1582,83 @@ class ExcelProcessingController extends Controller
     }
 
     /**
+     * Delete a single customer update audit history log
+     */
+    public function deleteCustomerUpdateLog($id)
+    {
+        $log = \App\Models\CustomerRecordHistory::findOrFail($id);
+        $customerId = $log->customer_id ?: ('ID #' . $log->customer_record_id);
+        $fieldName = $log->field_name;
+        $log->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => "Audit log for Customer '{$customerId}' ({$fieldName}) deleted successfully.",
+        ], 200);
+    }
+
+    /**
+     * Bulk delete selected customer update audit history logs
+     */
+    public function deleteCustomerUpdateLogsBulk(Request $request)
+    {
+        $ids = $request->input('ids', []);
+        if (empty($ids) || !is_array($ids)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'No audit log IDs provided for deletion.',
+            ], 400);
+        }
+
+        $deletedCount = \App\Models\CustomerRecordHistory::whereIn('id', $ids)->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => "Successfully deleted {$deletedCount} update audit logs.",
+            'deleted_count' => $deletedCount,
+        ], 200);
+    }
+
+    /**
+     * Clear customer update audit history logs matching filter or entirely
+     */
+    public function clearCustomerUpdateLogs(Request $request)
+    {
+        $month = trim((string)$request->input('month'));
+        $filterBy = trim((string)$request->input('filter_by', 'update_month'));
+        $field = trim((string)$request->input('field'));
+        $clearAll = $request->boolean('clear_all', false);
+
+        $query = \App\Models\CustomerRecordHistory::query();
+
+        if (!$clearAll && !empty($month) && $month !== 'all') {
+            if ($filterBy === 'billing_month') {
+                $query->whereHas('customerRecord', function ($q) use ($month) {
+                    $q->where('billing_month', $month);
+                });
+            } else {
+                if (preg_match('/^\d{4}-\d{2}$/', $month)) {
+                    $query->whereRaw("DATE_FORMAT(created_at, '%Y-%m') = ?", [$month]);
+                } else {
+                    $query->whereRaw("DATE_FORMAT(created_at, '%M %Y') = ?", [$month]);
+                }
+            }
+        }
+
+        if (!$clearAll && !empty($field) && $field !== 'all') {
+            $query->where('field_name', $field);
+        }
+
+        $deletedCount = $query->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => "Successfully cleared {$deletedCount} update audit records.",
+            'deleted_count' => $deletedCount,
+        ], 200);
+    }
+
+    /**
      * Compare two selected months to audit New Connections & Line Disconnections
      */
     public function getMonthlyComparisonReport(Request $request)
@@ -1383,6 +1733,76 @@ class ExcelProcessingController extends Controller
             'message' => 'Monthly Connection Audit Excel Report generated successfully!',
             'file_name' => $fileName,
             'download_url' => url(Storage::url($filePath)),
+        ], 200);
+    }
+
+    /**
+     * Get Collector & Area wise Customer and Revenue Decrease Report
+     */
+    public function getTargetDecreaseReport(Request $request)
+    {
+        $user = $request->user();
+        $baseMonth = trim((string)$request->input('base_month'));
+        $compareMonth = trim((string)$request->input('compare_month'));
+
+        // If either is empty, determine sensible defaults
+        if (empty($compareMonth) || empty($baseMonth)) {
+            $monthsQuery = \App\Models\CustomerMonthlyBilling::whereNotNull('billing_month');
+            if (!$user->isAdmin()) {
+                $monthsQuery->whereHas('processedFile', function($q) use ($user) {
+                    $q->where('user_id', $user->id);
+                });
+            }
+            $availableMonths = $monthsQuery->pluck('billing_month')->unique()->values()->toArray();
+            
+            // Sort chronologically ascending
+            usort($availableMonths, function($a, $b) {
+                return (strtotime("1 " . $a) ?: 0) - (strtotime("1 " . $b) ?: 0);
+            });
+
+            if (count($availableMonths) >= 2) {
+                if (empty($compareMonth)) {
+                    $compareMonth = $availableMonths[count($availableMonths) - 1];
+                }
+                if (empty($baseMonth)) {
+                    $cIdx = array_search($compareMonth, $availableMonths);
+                    if ($cIdx !== false && $cIdx > 0) {
+                        $baseMonth = $availableMonths[$cIdx - 1];
+                    } else {
+                        $baseMonth = $availableMonths[0];
+                    }
+                }
+            } elseif (count($availableMonths) === 1) {
+                $baseMonth = $baseMonth ?: $availableMonths[0];
+                $compareMonth = $compareMonth ?: $availableMonths[0];
+            }
+        }
+
+        if (empty($baseMonth) || empty($compareMonth)) {
+            return response()->json([
+                'message' => 'Please upload data for at least one month to view report.',
+                'data' => null
+            ], 200);
+        }
+
+        // Ensure Base Month (Month A) is always chronologically earlier than Compare Month (Month B)
+        $timeBase = strtotime("1 " . $baseMonth);
+        $timeCompare = strtotime("1 " . $compareMonth);
+        if ($timeBase && $timeCompare && $timeBase > $timeCompare) {
+            $temp = $baseMonth;
+            $baseMonth = $compareMonth;
+            $compareMonth = $temp;
+        }
+
+        $data = $this->formattingService->getCustomerDecreaseReport(
+            $baseMonth,
+            $compareMonth,
+            $user->isAdmin() ? null : $user->id
+        );
+
+        return response()->json([
+            'message' => "Customer and revenue decrease report between {$baseMonth} and {$compareMonth} generated successfully.",
+            'data' => $data,
         ], 200);
     }
 }

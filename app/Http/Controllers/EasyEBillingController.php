@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\EasyEBillingVerificationRequiredException;
 use App\Models\Customer;
 use App\Models\CustomerMonthlyBilling;
 use App\Models\CustomerRecordHistory;
@@ -17,20 +18,39 @@ class EasyEBillingController extends Controller
      */
     public function testConnection(EasyEBillingService $billingService)
     {
+        $meta = $billingService->getCredentialMeta();
+
         try {
             $token = $billingService->login(true);
             return response()->json([
                 'success' => true,
                 'status' => 'connected',
-                'message' => 'Connected successfully to EasyEBilling system!',
+                'message' => "Connected successfully to EasyEBilling as {$meta['email']} ({$meta['source']}).",
+                'credential_source' => $meta['source'],
+                'easyebilling_email' => $meta['email'],
+                'easyebilling_url' => $meta['url'],
                 'token_sample' => substr($token, 0, 10) . '...',
             ], 200);
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            return response()->json([
+                'success' => false,
+                'status' => 'verification_required',
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'credential_source' => $meta['source'],
+                'easyebilling_email' => $meta['email'],
+                'easyebilling_url' => $meta['url'],
+                'message' => $e->getMessage(),
+            ], 428);
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
                 'status' => 'disconnected',
+                'credential_source' => $meta['source'],
+                'easyebilling_email' => $meta['email'],
+                'easyebilling_url' => $meta['url'],
                 'message' => 'EasyEBilling connection failed: ' . $e->getMessage(),
-            ], 500);
+            ], 422);
         }
     }
 
@@ -49,6 +69,19 @@ class EasyEBillingController extends Controller
                 'message' => $result['message'],
                 'log' => $log->fresh(),
             ], $result['success'] ? 200 : 422);
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            $log->update([
+                'billing_sync_status' => 'failed',
+                'billing_sync_error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+                'log' => $log->fresh(),
+            ], 428);
         } catch (\Throwable $e) {
             $log->update([
                 'billing_sync_status' => 'failed',
@@ -115,6 +148,14 @@ class EasyEBillingController extends Controller
                 'message' => "Bulk sync finished: {$results['synced']} succeeded, {$results['failed']} failed out of {$results['total']}.",
                 'results' => $results,
             ], 200);
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            return response()->json([
+                'success' => false,
+                'status' => 'verification_required',
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+            ], 428);
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
@@ -204,6 +245,13 @@ class EasyEBillingController extends Controller
             }
 
             return response()->json($data);
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            return response()->json([
+                'success' => false,
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+            ], 428);
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
@@ -245,6 +293,13 @@ class EasyEBillingController extends Controller
             }
 
             return response()->json($data);
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            return response()->json([
+                'success' => false,
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+            ], 428);
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
@@ -270,6 +325,13 @@ class EasyEBillingController extends Controller
                 'count' => count($data),
                 'data' => $data,
             ]);
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            return response()->json([
+                'success' => false,
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+            ], 428);
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
@@ -300,25 +362,34 @@ class EasyEBillingController extends Controller
         $results = [];
         $hasError = false;
 
-        foreach ($changes as $key => $val) {
-            $oldVal = isset($oldValues[$key]) ? (string)$oldValues[$key] : null;
+        try {
+            foreach ($changes as $key => $val) {
+                $oldVal = isset($oldValues[$key]) ? (string)$oldValues[$key] : null;
 
-            // Create a pseudo log to reuse the proven mapping logic
-            $tempLog = new CustomerRecordHistory([
-                'customer_id' => $customerId,
-                'field_name' => $key,
-                'old_value' => $oldVal,
-                'new_value' => (string)$val,
-                'billing_pk' => $knownPk,
-            ]);
+                // Create a pseudo log to reuse the proven mapping logic
+                $tempLog = new CustomerRecordHistory([
+                    'customer_id' => $customerId,
+                    'field_name' => $key,
+                    'old_value' => $oldVal,
+                    'new_value' => (string)$val,
+                    'billing_pk' => $knownPk,
+                ]);
 
-            $res = $billingService->syncAuditHistoryRecord($tempLog);
-            $results[$key] = $res;
-            if (empty($res['success'])) {
-                $hasError = true;
-            } elseif (!empty($res['pk'])) {
-                $knownPk = $res['pk'];
+                $res = $billingService->syncAuditHistoryRecord($tempLog);
+                $results[$key] = $res;
+                if (empty($res['success'])) {
+                    $hasError = true;
+                } elseif (!empty($res['pk'])) {
+                    $knownPk = $res['pk'];
+                }
             }
+        } catch (EasyEBillingVerificationRequiredException $e) {
+            return response()->json([
+                'success' => false,
+                'verification_required' => true,
+                'verification' => $e->getVerificationInfo(),
+                'message' => $e->getMessage(),
+            ], 428);
         }
 
         return response()->json([

@@ -2,7 +2,10 @@
 
 namespace App\Services;
 
+use App\Exceptions\EasyEBillingVerificationRequiredException;
+use App\Models\User;
 use GuzzleHttp\Cookie\FileCookieJar;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -10,16 +13,121 @@ use Illuminate\Support\Facades\Log;
 class EasyEBillingService
 {
     protected string $baseUrl;
-    protected ?string $email;
-    protected ?string $password;
-    protected string $cookieFilePath;
+    protected ?string $email = null;
+    protected ?string $password = null;
+    protected string $credentialSource = 'env';
+    protected string $cookieFilePath = '';
+    protected bool $hasExplicitCredentials = false;
 
     public function __construct()
     {
-        $this->baseUrl = rtrim(config('services.easyebilling.url', env('EASYE_BILLING_URL', 'https://catv.easyebilling.com')), '/');
+        $this->baseUrl = rtrim((string)config('services.easyebilling.url', env('EASYE_BILLING_URL', 'https://catv.easyebilling.com')), '/');
         $this->email = config('services.easyebilling.email', env('EASYE_BILLING_EMAIL'));
         $this->password = config('services.easyebilling.password', env('EASYE_BILLING_PASSWORD'));
         $this->cookieFilePath = storage_path('app/easyebilling_cookies.json');
+    }
+
+    /**
+     * Override credentials for the current service instance (e.g. when testing from Profile).
+     */
+    public function withCredentials(?string $url, ?string $email, ?string $password, string $source = 'custom'): self
+    {
+        $cleanUrl = trim((string)$url);
+        $this->baseUrl = $cleanUrl !== ''
+            ? rtrim($cleanUrl, '/')
+            : rtrim((string)config('services.easyebilling.url', 'https://catv.easyebilling.com'), '/');
+        $this->email = $email !== null ? trim($email) : null;
+        $this->password = $password;
+        $this->credentialSource = $source;
+        $this->hasExplicitCredentials = true;
+        $this->cookieFilePath = $this->buildCookieFilePath();
+
+        return $this;
+    }
+
+    /**
+     * Reset explicit override so credentials resolve dynamically from auth user / default / .env.
+     */
+    public function resetCredentialsOverride(): self
+    {
+        $this->hasExplicitCredentials = false;
+        return $this;
+    }
+
+    /**
+     * Resolve effective EasyEBilling credentials:
+     * 1. Explicit override (e.g. Profile Test Connection)
+     * 2. Authenticated user's saved profile credentials
+     * 3. Workspace default user credentials in DB
+     * 4. .env fallback
+     */
+    public function resolveCredentials(): array
+    {
+        if (!$this->hasExplicitCredentials) {
+            $defaultUrl = rtrim((string)config('services.easyebilling.url', env('EASYE_BILLING_URL', 'https://catv.easyebilling.com')), '/');
+            $resolved = false;
+
+            $authUser = Auth::user();
+            if ($authUser instanceof User && $authUser->hasEasyebillingCredentials()) {
+                $this->baseUrl = !empty($authUser->easyebilling_url) ? rtrim((string)$authUser->easyebilling_url, '/') : $defaultUrl;
+                $this->email = trim((string)$authUser->easyebilling_email);
+                $this->password = $authUser->getDecryptedEasyebillingPassword();
+                $this->credentialSource = 'profile';
+                $resolved = true;
+            }
+
+            if (!$resolved) {
+                $defaultUser = User::where('easyebilling_is_default', true)
+                    ->whereNotNull('easyebilling_email')
+                    ->whereNotNull('easyebilling_password')
+                    ->first();
+
+                if ($defaultUser && $defaultUser->hasEasyebillingCredentials()) {
+                    $this->baseUrl = !empty($defaultUser->easyebilling_url) ? rtrim((string)$defaultUser->easyebilling_url, '/') : $defaultUrl;
+                    $this->email = trim((string)$defaultUser->easyebilling_email);
+                    $this->password = $defaultUser->getDecryptedEasyebillingPassword();
+                    $this->credentialSource = 'system_default';
+                    $resolved = true;
+                }
+            }
+
+            if (!$resolved) {
+                $this->baseUrl = $defaultUrl;
+                $this->email = config('services.easyebilling.email', env('EASYE_BILLING_EMAIL'));
+                $this->password = config('services.easyebilling.password', env('EASYE_BILLING_PASSWORD'));
+                $this->credentialSource = 'env';
+            }
+        }
+
+        $this->cookieFilePath = $this->buildCookieFilePath();
+
+        return [
+            'url' => $this->baseUrl,
+            'email' => $this->email,
+            'source' => $this->credentialSource,
+        ];
+    }
+
+    public function getCredentialMeta(): array
+    {
+        return $this->resolveCredentials();
+    }
+
+    protected function getSessionKey(): string
+    {
+        $url = strtolower(rtrim($this->baseUrl, '/'));
+        $email = strtolower(trim((string)$this->email));
+        return md5($url . '|' . $email);
+    }
+
+    protected function getCacheKey(): string
+    {
+        return 'easyebilling_csrf_token_' . $this->getSessionKey();
+    }
+
+    protected function buildCookieFilePath(): string
+    {
+        return storage_path('app/easyebilling_cookies_' . $this->getSessionKey() . '.json');
     }
 
     /**
@@ -27,6 +135,7 @@ class EasyEBillingService
      */
     protected function getCookieJar(): FileCookieJar
     {
+        $this->resolveCredentials();
         $dir = dirname($this->cookieFilePath);
         if (!is_dir($dir)) {
             mkdir($dir, 0755, true);
@@ -35,13 +144,36 @@ class EasyEBillingService
     }
 
     /**
-     * Clear stored session and cookies.
+     * Clear stored session and CSRF cache.
+     *
+     * @param bool $clearAllCookies True to wipe all cookies (including trusted-device cookies); false keeps non-session cookies.
      */
-    public function clearSession(): void
+    public function clearSession(bool $clearAllCookies = false): void
     {
-        if (file_exists($this->cookieFilePath)) {
-            @unlink($this->cookieFilePath);
+        $this->resolveCredentials();
+
+        if ($clearAllCookies) {
+            if (!empty($this->cookieFilePath) && file_exists($this->cookieFilePath)) {
+                @unlink($this->cookieFilePath);
+            }
+            $legacyCookie = storage_path('app/easyebilling_cookies.json');
+            if (file_exists($legacyCookie)) {
+                @unlink($legacyCookie);
+            }
+        } elseif (!empty($this->cookieFilePath) && file_exists($this->cookieFilePath)) {
+            $raw = @file_get_contents($this->cookieFilePath);
+            $decoded = json_decode((string)$raw, true);
+            if (is_array($decoded)) {
+                // Keep trusted-device / persistent cookies; strip only volatile session/XSRF cookies
+                $preserved = array_values(array_filter($decoded, function ($cookie) {
+                    $name = strtolower((string)($cookie['Name'] ?? ''));
+                    return !in_array($name, ['easyebillingcom_session', 'xsrf-token', 'laravel_session'], true);
+                }));
+                @file_put_contents($this->cookieFilePath, json_encode($preserved));
+            }
         }
+
+        Cache::forget($this->getCacheKey());
         Cache::forget('easyebilling_csrf_token');
     }
 
@@ -50,67 +182,729 @@ class EasyEBillingService
      */
     public function login(bool $force = false): string
     {
-        $cachedToken = Cache::get('easyebilling_csrf_token');
+        $this->resolveCredentials();
+
+        if (empty($this->email) || empty($this->password)) {
+            throw new \Exception("EasyEBilling credentials are not configured. Please save your EasyEBilling email and password in User Profile.");
+        }
+
+        $cacheKey = $this->getCacheKey();
+        $cachedToken = Cache::get($cacheKey);
         if (!$force && $cachedToken && file_exists($this->cookieFilePath) && filesize($this->cookieFilePath) > 10) {
             return $cachedToken;
         }
 
-        $this->clearSession();
+        $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+        // If force-checking, first verify whether existing cookies already hold a valid authenticated session
+        if ($force && file_exists($this->cookieFilePath) && filesize($this->cookieFilePath) > 10) {
+            $existingJar = new FileCookieJar($this->cookieFilePath, true);
+            $homeCheck = Http::withOptions([
+                'cookies' => $existingJar,
+                'verify' => false,
+                'timeout' => 20,
+                'headers' => [
+                    'User-Agent' => $userAgent,
+                    'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                ],
+            ])->get("{$this->baseUrl}/home");
+
+            $existingJar->save($this->cookieFilePath);
+
+            if ($this->isAccountSecurityResponse($homeCheck)) {
+                Cache::forget($cacheKey);
+                throw $this->buildVerificationRequiredException($homeCheck->body());
+            }
+
+            if ($homeCheck->successful() && !$this->isLoginPage($homeCheck)) {
+                $freshToken = $this->extractCsrfToken($homeCheck->body());
+                if ($freshToken) {
+                    Cache::put($cacheKey, $freshToken, now()->addHours(6));
+                    Log::info("EasyEBilling: Reused active verified session for {$this->email} (source: {$this->credentialSource}).");
+                    return $freshToken;
+                }
+            }
+        }
+
+        // Reset volatile session cookies while preserving any trusted-device cookies
+        $this->clearSession(false);
         $cookieJar = $this->getCookieJar();
 
-        // Step 1: GET login page to obtain initial CSRF token and session cookie
+        // Step 1: GET login page to obtain initial CSRF token, hidden fields, and session cookie
         $loginPageResponse = Http::withOptions([
             'cookies' => $cookieJar,
             'verify' => false,
+            'timeout' => 25,
             'headers' => [
-                'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'User-Agent' => $userAgent,
+                'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             ],
         ])->get("{$this->baseUrl}/login");
+
+        $cookieJar->save($this->cookieFilePath);
+
+        if ($this->isAccountSecurityResponse($loginPageResponse)) {
+            Cache::forget($cacheKey);
+            throw $this->buildVerificationRequiredException($loginPageResponse->body());
+        }
 
         if (!$loginPageResponse->successful()) {
             throw new \Exception("EasyEBilling login page unreachable. Status: " . $loginPageResponse->status());
         }
 
-        $initialToken = $this->extractCsrfToken($loginPageResponse->body());
+        if (!$this->isLoginPage($loginPageResponse)) {
+            $alreadyToken = $this->extractCsrfToken($loginPageResponse->body());
+            if ($alreadyToken) {
+                Cache::put($cacheKey, $alreadyToken, now()->addHours(6));
+                return $alreadyToken;
+            }
+        }
+
+        $loginHtml = $loginPageResponse->body();
+        $formMeta = $this->extractLoginFormMetadata($loginHtml);
+        $initialToken = $formMeta['token'] ?: $this->extractCsrfToken($loginHtml);
+
         if (!$initialToken) {
             throw new \Exception("Could not extract CSRF token from EasyEBilling login page.");
         }
 
-        // Save session cookies received from login page
-        $cookieJar->save($this->cookieFilePath);
+        $loginPayload = array_merge($formMeta['hidden_inputs'], [
+            '_token' => $initialToken,
+            $formMeta['email_field'] => $this->email,
+            $formMeta['password_field'] => $this->password,
+            'remember' => 'on',
+        ]);
 
         // Step 2: POST credentials to authenticate
         $authResponse = Http::withOptions([
             'cookies' => $cookieJar,
             'verify' => false,
+            'timeout' => 25,
             'headers' => [
-                'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'User-Agent' => $userAgent,
+                'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Referer' => "{$this->baseUrl}/login",
+                'Origin' => $this->baseUrl,
             ],
-        ])->asForm()->post("{$this->baseUrl}/login", [
-            '_token' => $initialToken,
-            'email' => $this->email,
-            'password' => $this->password,
-        ]);
+        ])->asForm()->post($formMeta['action'], $loginPayload);
 
-        // Explicitly persist cookies after login
+        // Explicitly persist cookies after login attempt
         $cookieJar->save($this->cookieFilePath);
 
         if ($authResponse->status() === 419) {
-            throw new \Exception("EasyEBilling CSRF mismatch during login.");
+            $this->clearSession(false);
+            throw new \Exception("EasyEBilling CSRF token mismatch during login. Please try again.");
+        }
+
+        if ($authResponse->status() === 429) {
+            $this->clearSession(false);
+            throw new \Exception("EasyEBilling login temporarily rate-limited. Please wait a minute and try again.");
+        }
+
+        // Check if EasyEBilling redirected to /account-security (new device / OTP verification required)
+        if ($this->isAccountSecurityResponse($authResponse)) {
+            Cache::forget($cacheKey);
+            Log::warning("EasyEBilling account-security verification required for {$this->email} (source: {$this->credentialSource}).");
+            throw $this->buildVerificationRequiredException($authResponse->body());
         }
 
         $body = $authResponse->body();
-        if (str_contains($body, 'These credentials do not match our records')) {
-            throw new \Exception("Invalid EasyEBilling credentials. Please check your email and password in .env.");
+        $loginError = $this->extractLoginErrorMessage($body);
+
+        if ($loginError !== null || $this->isLoginPage($authResponse) || !$authResponse->successful()) {
+            $this->clearSession(false);
+            $detail = $loginError ?: ("Unexpected login response (HTTP " . $authResponse->status() . ").");
+            Log::warning("EasyEBilling login failed for {$this->email} (source: {$this->credentialSource}): {$detail}");
+            throw new \Exception("EasyEBilling login failed: {$detail} Please verify your EasyEBilling email and password in User Profile.");
         }
 
-        // Step 3: Extract fresh token from the landing page
+        // Step 3: Extract fresh token from the authenticated landing page
         $freshToken = $this->extractCsrfToken($body) ?: $initialToken;
-        Cache::put('easyebilling_csrf_token', $freshToken, now()->addHours(6));
+        Cache::put($cacheKey, $freshToken, now()->addHours(6));
 
-        Log::info("EasyEBilling: Successfully logged in.");
+        Log::info("EasyEBilling: Successfully logged in as {$this->email} (source: {$this->credentialSource}).");
         return $freshToken;
+    }
+
+    /**
+     * Check if an HTTP response indicates EasyEBilling's /account-security verification gate.
+     */
+    protected function isAccountSecurityResponse($response): bool
+    {
+        if (!$response) {
+            return false;
+        }
+
+        $location = strtolower((string)$response->header('Location'));
+        if (str_contains($location, 'account-security')) {
+            return true;
+        }
+
+        $body = (string)$response->body();
+        if (str_contains($body, 'account-security') &&
+            (str_contains($body, 'AjaxSessionTimeoutRedirect') ||
+             str_contains($body, 'Account verification required') ||
+             str_contains($body, 'account-security/send-code') ||
+             str_contains($body, 'as-card'))) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Guard an HTTP response against EasyEBilling's /account-security OTP verification gate.
+     */
+    protected function guardAuthenticatedResponse($response): void
+    {
+        if (!$this->isAccountSecurityResponse($response)) {
+            return;
+        }
+
+        Cache::forget($this->getCacheKey());
+        $body = (string)$response->body();
+
+        // If this was an AJAX JSON redirect, fetch /account-security HTML to parse OTP channels
+        if (str_contains($body, 'AjaxSessionTimeoutRedirect') || !str_contains($body, 'as-card')) {
+            try {
+                $cookieJar = $this->getCookieJar();
+                $secRes = Http::withOptions([
+                    'cookies' => $cookieJar,
+                    'verify' => false,
+                    'timeout' => 20,
+                    'headers' => ['User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'],
+                ])->get("{$this->baseUrl}/account-security");
+                $cookieJar->save($this->cookieFilePath);
+                if ($secRes->successful()) {
+                    $body = $secRes->body();
+                }
+            } catch (\Throwable $e) {
+                // fallback to default info
+            }
+        }
+
+        throw $this->buildVerificationRequiredException($body);
+    }
+
+    /**
+     * Build a structured EasyEBillingVerificationRequiredException from /account-security HTML.
+     */
+    protected function buildVerificationRequiredException(string $html = ''): EasyEBillingVerificationRequiredException
+    {
+        $info = $this->parseAccountSecurityHtml($html);
+        $targetHint = '';
+        if (!empty($info['channels'][0]['target'])) {
+            $targetHint = " (" . $info['channels'][0]['target'] . ")";
+        }
+
+        $msg = "EasyEBilling device verification (OTP) required{$targetHint}. Please open User Profile → EasyEBilling Account Integration to request and submit the OTP code.";
+
+        return new EasyEBillingVerificationRequiredException($msg, $info);
+    }
+
+    /**
+     * Parse EasyEBilling /account-security HTML to extract channels, masked phone/email, OTP form fields, and errors.
+     */
+    protected function parseAccountSecurityHtml(string $html): array
+    {
+        $info = [
+            'step' => 'choose_channel',
+            'heading' => '',
+            'subtitle' => '',
+            'error' => null,
+            'notice' => null,
+            'channels' => [],
+            'verify_form' => null,
+        ];
+
+        if (trim($html) === '') {
+            return $info;
+        }
+
+        $dom = new \DOMDocument();
+        @$dom->loadHTML($html);
+        $xpath = new \DOMXPath($dom);
+
+        $h3 = $xpath->query('//div[contains(@class, "as-card")]//h3')->item(0);
+        if ($h3) {
+            $info['heading'] = trim(preg_replace('/\s+/', ' ', (string)$h3->textContent));
+        }
+        $sub = $xpath->query('//div[contains(@class, "as-card")]//*[contains(@class, "as-sub")]')->item(0);
+        if ($sub) {
+            $info['subtitle'] = trim(preg_replace('/\s+/', ' ', (string)$sub->textContent));
+        }
+
+        $errNode = $xpath->query('//*[contains(@class, "help-block") or contains(@class, "alert-danger") or contains(@class, "text-danger")]')->item(0);
+        if ($errNode) {
+            $errText = trim(preg_replace('/\s+/', ' ', (string)$errNode->textContent));
+            if ($errText !== '') {
+                $info['error'] = $errText;
+            }
+        }
+
+        $okNode = $xpath->query('//*[contains(@class, "alert-success") or contains(@class, "alert-info")]')->item(0);
+        if ($okNode) {
+            $okText = trim(preg_replace('/\s+/', ' ', (string)$okNode->textContent));
+            if ($okText !== '') {
+                $info['notice'] = $okText;
+            }
+        }
+
+        // Parse send-code channel forms (.as-phone / .as-email / form[action*="send-code"])
+        foreach ($xpath->query('//form[contains(@action, "send-code")]') as $form) {
+            $action = trim((string)$form->getAttribute('action'));
+            if ($action !== '' && !str_starts_with($action, 'http')) {
+                $action = $this->baseUrl . '/' . ltrim($action, '/');
+            }
+
+            $hidden = [];
+            $channel = 'sms';
+            foreach ($xpath->query('.//input[@type="hidden"]', $form) as $inp) {
+                $n = trim((string)$inp->getAttribute('name'));
+                $v = (string)$inp->getAttribute('value');
+                if ($n !== '') {
+                    $hidden[$n] = $v;
+                    if ($n === 'channel' && $v !== '') {
+                        $channel = $v;
+                    }
+                }
+            }
+
+            $label = '';
+            $target = '';
+            $parent = $form->parentNode;
+            if ($parent) {
+                $smallNode = $xpath->query('.//small', $parent)->item(0);
+                $numNode = $xpath->query('.//*[contains(@class, "num")]', $parent)->item(0);
+                if ($smallNode) {
+                    $label = trim((string)$smallNode->textContent);
+                }
+                if ($numNode) {
+                    $target = trim((string)$numNode->textContent);
+                }
+            }
+
+            $info['channels'][] = [
+                'channel' => $channel,
+                'label' => $label ?: strtoupper($channel),
+                'target' => $target,
+                'action' => $action,
+                'hidden_inputs' => $hidden,
+            ];
+        }
+
+        // Parse OTP code entry form (contains .as-code or code/otp input)
+        foreach ($xpath->query('//form') as $form) {
+            $action = trim((string)$form->getAttribute('action'));
+            if (str_contains($action, 'logout') || str_contains($action, 'send-code')) {
+                continue;
+            }
+
+            $codeInput = $xpath->query('.//input[contains(@class, "as-code") or @name="code" or @name="otp" or @name="verification_code" or @type="text" or @type="number" or @type="tel"]', $form)->item(0);
+            if ($codeInput) {
+                if ($action !== '' && !str_starts_with($action, 'http')) {
+                    $action = $this->baseUrl . '/' . ltrim($action, '/');
+                } elseif ($action === '') {
+                    $action = "{$this->baseUrl}/account-security";
+                }
+
+                $hidden = [];
+                foreach ($xpath->query('.//input[@type="hidden"]', $form) as $inp) {
+                    $n = trim((string)$inp->getAttribute('name'));
+                    $v = (string)$inp->getAttribute('value');
+                    if ($n !== '') {
+                        $hidden[$n] = $v;
+                    }
+                }
+
+                $trustField = null;
+                $checkbox = $xpath->query('.//input[@type="checkbox"]', $form)->item(0);
+                if ($checkbox) {
+                    $trustField = trim((string)$checkbox->getAttribute('name')) ?: null;
+                }
+
+                $codeFieldName = trim((string)$codeInput->getAttribute('name')) ?: 'code';
+                $info['step'] = 'enter_code';
+                $info['verify_form'] = [
+                    'action' => $action,
+                    'code_field' => $codeFieldName,
+                    'trust_field' => $trustField,
+                    'hidden_inputs' => $hidden,
+                ];
+                break;
+            }
+        }
+
+        return $info;
+    }
+
+    /**
+     * Get the current /account-security verification state for the active credentials.
+     */
+    public function getAccountSecurityState(): array
+    {
+        $this->resolveCredentials();
+        if (empty($this->email) || empty($this->password)) {
+            throw new \Exception("EasyEBilling credentials are not configured.");
+        }
+
+        $cookieJar = $this->getCookieJar();
+        $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+        $res = Http::withOptions([
+            'cookies' => $cookieJar,
+            'verify' => false,
+            'timeout' => 25,
+            'headers' => ['User-Agent' => $userAgent],
+        ])->get("{$this->baseUrl}/account-security");
+
+        $cookieJar->save($this->cookieFilePath);
+
+        if ($this->isLoginPage($res)) {
+            // Session expired; re-login which will either succeed or throw EasyEBillingVerificationRequiredException
+            $this->login(true);
+            return ['verified' => true, 'verification_required' => false];
+        }
+
+        if (!$this->isAccountSecurityResponse($res)) {
+            $freshToken = $this->extractCsrfToken($res->body());
+            if ($freshToken) {
+                Cache::put($this->getCacheKey(), $freshToken, now()->addHours(6));
+            }
+            return ['verified' => true, 'verification_required' => false];
+        }
+
+        return [
+            'verified' => false,
+            'verification_required' => true,
+            'verification' => $this->parseAccountSecurityHtml($res->body()),
+        ];
+    }
+
+    /**
+     * Request EasyEBilling to send an OTP verification code via SMS or Email.
+     */
+    public function sendAccountSecurityOtp(string $channel = 'sms'): array
+    {
+        $this->resolveCredentials();
+        if (empty($this->email) || empty($this->password)) {
+            throw new \Exception("EasyEBilling credentials are not configured.");
+        }
+
+        $cookieJar = $this->getCookieJar();
+        $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+        // Ensure we have an active /account-security session first
+        $secRes = Http::withOptions([
+            'cookies' => $cookieJar,
+            'verify' => false,
+            'timeout' => 25,
+            'headers' => ['User-Agent' => $userAgent],
+        ])->get("{$this->baseUrl}/account-security");
+        $cookieJar->save($this->cookieFilePath);
+
+        if ($this->isLoginPage($secRes)) {
+            try {
+                $this->login(true);
+                return [
+                    'success' => true,
+                    'verified' => true,
+                    'verification_required' => false,
+                    'message' => 'EasyEBilling login verified without needing OTP!',
+                ];
+            } catch (EasyEBillingVerificationRequiredException $e) {
+                $cookieJar = $this->getCookieJar();
+                $secRes = Http::withOptions([
+                    'cookies' => $cookieJar,
+                    'verify' => false,
+                    'timeout' => 25,
+                    'headers' => ['User-Agent' => $userAgent],
+                ])->get("{$this->baseUrl}/account-security");
+                $cookieJar->save($this->cookieFilePath);
+            }
+        }
+
+        if (!$this->isAccountSecurityResponse($secRes)) {
+            $freshToken = $this->extractCsrfToken($secRes->body());
+            if ($freshToken) {
+                Cache::put($this->getCacheKey(), $freshToken, now()->addHours(6));
+            }
+            return [
+                'success' => true,
+                'verified' => true,
+                'verification_required' => false,
+                'message' => 'This device is already verified in EasyEBilling.',
+            ];
+        }
+
+        $parsed = $this->parseAccountSecurityHtml($secRes->body());
+        $selectedChannel = null;
+        foreach ($parsed['channels'] as $ch) {
+            if (strcasecmp($ch['channel'], $channel) === 0) {
+                $selectedChannel = $ch;
+                break;
+            }
+        }
+        if (!$selectedChannel && !empty($parsed['channels'])) {
+            $selectedChannel = $parsed['channels'][0];
+        }
+
+        $actionUrl = $selectedChannel['action'] ?? "{$this->baseUrl}/account-security/send-code";
+        $payload = $selectedChannel['hidden_inputs'] ?? [];
+        if (empty($payload['_token'])) {
+            $payload['_token'] = $this->extractCsrfToken($secRes->body());
+        }
+        if (empty($payload['channel'])) {
+            $payload['channel'] = $selectedChannel['channel'] ?? $channel;
+        }
+
+        $sendRes = Http::withOptions([
+            'cookies' => $cookieJar,
+            'verify' => false,
+            'timeout' => 25,
+            'headers' => [
+                'User-Agent' => $userAgent,
+                'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Referer' => "{$this->baseUrl}/account-security",
+                'Origin' => $this->baseUrl,
+            ],
+        ])->asForm()->post($actionUrl, $payload);
+
+        $cookieJar->save($this->cookieFilePath);
+
+        if ($this->isLoginPage($sendRes)) {
+            throw new \Exception("EasyEBilling session expired before OTP could be sent. Please retry Test Connection.");
+        }
+
+        $afterParsed = $this->parseAccountSecurityHtml($sendRes->body());
+        if (!empty($afterParsed['error'])) {
+            return [
+                'success' => false,
+                'verified' => false,
+                'verification_required' => true,
+                'message' => $afterParsed['error'],
+                'verification' => $afterParsed,
+            ];
+        }
+
+        $target = $selectedChannel['target'] ?? '';
+        return [
+            'success' => true,
+            'verified' => false,
+            'verification_required' => true,
+            'message' => $afterParsed['notice'] ?: ("OTP code sent" . ($target ? " to {$target}" : '') . ". Please enter the code below."),
+            'verification' => $afterParsed,
+        ];
+    }
+
+    /**
+     * Submit the OTP verification code to EasyEBilling /account-security and persist trusted-device cookies.
+     */
+    public function verifyAccountSecurityOtp(string $code, bool $trustDevice = true): array
+    {
+        $this->resolveCredentials();
+        if (empty($this->email) || empty($this->password)) {
+            throw new \Exception("EasyEBilling credentials are not configured.");
+        }
+
+        $code = trim($code);
+        if ($code === '') {
+            throw new \Exception("Please enter the OTP verification code.");
+        }
+
+        $cookieJar = $this->getCookieJar();
+        $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+        $secRes = Http::withOptions([
+            'cookies' => $cookieJar,
+            'verify' => false,
+            'timeout' => 25,
+            'headers' => ['User-Agent' => $userAgent],
+        ])->get("{$this->baseUrl}/account-security");
+        $cookieJar->save($this->cookieFilePath);
+
+        if ($this->isLoginPage($secRes)) {
+            throw new \Exception("EasyEBilling session expired. Please click Save & Verify or Test Connection to start OTP verification again.");
+        }
+
+        if (!$this->isAccountSecurityResponse($secRes)) {
+            $freshToken = $this->extractCsrfToken($secRes->body());
+            if ($freshToken) {
+                Cache::put($this->getCacheKey(), $freshToken, now()->addHours(6));
+            }
+            return [
+                'success' => true,
+                'verified' => true,
+                'verification_required' => false,
+                'message' => 'Device is already verified and connected to EasyEBilling!',
+            ];
+        }
+
+        $parsed = $this->parseAccountSecurityHtml($secRes->body());
+        $verifyForm = $parsed['verify_form'] ?? null;
+
+        $actionUrl = $verifyForm['action'] ?? "{$this->baseUrl}/account-security/verify";
+        $codeField = $verifyForm['code_field'] ?? 'code';
+        $payload = $verifyForm['hidden_inputs'] ?? [];
+        if (empty($payload['_token'])) {
+            $payload['_token'] = $this->extractCsrfToken($secRes->body());
+        }
+        $payload[$codeField] = $code;
+        if (!empty($verifyForm['trust_field']) && $trustDevice) {
+            $payload[$verifyForm['trust_field']] = '1';
+        }
+
+        $verifyRes = Http::withOptions([
+            'cookies' => $cookieJar,
+            'verify' => false,
+            'timeout' => 25,
+            'headers' => [
+                'User-Agent' => $userAgent,
+                'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Referer' => "{$this->baseUrl}/account-security",
+                'Origin' => $this->baseUrl,
+            ],
+        ])->asForm()->post($actionUrl, $payload);
+
+        $cookieJar->save($this->cookieFilePath);
+
+        if ($this->isAccountSecurityResponse($verifyRes)) {
+            $afterParsed = $this->parseAccountSecurityHtml($verifyRes->body());
+            return [
+                'success' => false,
+                'verified' => false,
+                'verification_required' => true,
+                'message' => $afterParsed['error'] ?: 'Invalid or expired OTP code. Please check the code and try again.',
+                'verification' => $afterParsed,
+            ];
+        }
+
+        if ($this->isLoginPage($verifyRes) || !$verifyRes->successful()) {
+            return [
+                'success' => false,
+                'verified' => false,
+                'verification_required' => false,
+                'message' => 'EasyEBilling verification failed (HTTP ' . $verifyRes->status() . '). Please try again.',
+            ];
+        }
+
+        // Verify authenticated access to /home and cache fresh CSRF token
+        $freshToken = $this->extractCsrfToken($verifyRes->body());
+        if (!$freshToken) {
+            $homeCheck = Http::withOptions([
+                'cookies' => $cookieJar,
+                'verify' => false,
+                'timeout' => 20,
+                'headers' => ['User-Agent' => $userAgent],
+            ])->get("{$this->baseUrl}/home");
+            $cookieJar->save($this->cookieFilePath);
+            $freshToken = $this->extractCsrfToken($homeCheck->body());
+        }
+
+        if ($freshToken) {
+            Cache::put($this->getCacheKey(), $freshToken, now()->addHours(6));
+        }
+
+        Log::info("EasyEBilling: OTP device verification completed for {$this->email} (source: {$this->credentialSource}).");
+
+        return [
+            'success' => true,
+            'verified' => true,
+            'verification_required' => false,
+            'message' => 'Device verified & EasyEBilling connected permanently!',
+        ];
+    }
+
+    /**
+     * Dynamically parse login form action, hidden fields, and field names from EasyEBilling HTML.
+     */
+    protected function extractLoginFormMetadata(string $html): array
+    {
+        $action = "{$this->baseUrl}/login";
+        $emailField = 'email';
+        $passwordField = 'password';
+        $hiddenInputs = [];
+        $token = null;
+
+        $dom = new \DOMDocument();
+        @$dom->loadHTML($html);
+        $xpath = new \DOMXPath($dom);
+
+        $forms = $xpath->query('//form');
+        $targetForm = null;
+        foreach ($forms as $form) {
+            if ($xpath->query('.//input[@type="password"]', $form)->length > 0) {
+                $targetForm = $form;
+                break;
+            }
+        }
+
+        if ($targetForm) {
+            $rawAction = trim((string)$targetForm->getAttribute('action'));
+            if ($rawAction !== '') {
+                if (str_starts_with($rawAction, 'http://') || str_starts_with($rawAction, 'https://')) {
+                    $action = $rawAction;
+                } else {
+                    $action = $this->baseUrl . '/' . ltrim($rawAction, '/');
+                }
+            }
+
+            foreach ($xpath->query('.//input', $targetForm) as $input) {
+                $type = strtolower(trim((string)$input->getAttribute('type')));
+                $name = trim((string)$input->getAttribute('name'));
+                $value = (string)$input->getAttribute('value');
+
+                if ($name === '') {
+                    continue;
+                }
+
+                if ($type === 'hidden') {
+                    $hiddenInputs[$name] = $value;
+                    if ($name === '_token' && $value !== '') {
+                        $token = $value;
+                    }
+                } elseif ($type === 'email' || in_array(strtolower($name), ['email', 'username', 'user_name', 'login'], true)) {
+                    $emailField = $name;
+                } elseif ($type === 'password') {
+                    $passwordField = $name;
+                }
+            }
+        }
+
+        return [
+            'action' => $action,
+            'email_field' => $emailField,
+            'password_field' => $passwordField,
+            'hidden_inputs' => $hiddenInputs,
+            'token' => $token,
+        ];
+    }
+
+    /**
+     * Extract validation or credential error messages from EasyEBilling login HTML.
+     */
+    protected function extractLoginErrorMessage(string $html): ?string
+    {
+        if (str_contains($html, 'These credentials do not match our records')) {
+            return 'These credentials do not match our records.';
+        }
+        if (str_contains($html, 'Your email or password do not match our records')) {
+            return 'Your email or password do not match our records.';
+        }
+
+        $dom = new \DOMDocument();
+        @$dom->loadHTML($html);
+        $xpath = new \DOMXPath($dom);
+
+        $nodes = $xpath->query('//*[contains(@class, "help-block") or contains(@class, "invalid-feedback") or contains(@class, "alert-danger") or contains(@class, "text-danger")]');
+        foreach ($nodes as $node) {
+            $text = trim(preg_replace('/\s+/', ' ', (string)$node->textContent));
+            if ($text !== '') {
+                return $text;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -153,9 +947,10 @@ class EasyEBillingService
         ]);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
         // If redirected to login or unauthorized, retry once with fresh login
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during search for {$term}. Re-authenticating...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -172,6 +967,7 @@ class EasyEBillingService
                 '_token' => $token,
             ]);
             $cookieJar->save($this->cookieFilePath);
+            $this->guardAuthenticatedResponse($response);
         }
 
         Log::info("EasyEBilling search response for [{$term}]: Status {$response->status()}, Body: " . substr($response->body(), 0, 300));
@@ -233,8 +1029,10 @@ class EasyEBillingService
             'value' => $fieldValue,
         ]);
 
+        $this->guardAuthenticatedResponse($response);
+
         // Retry once on session expiration
-        if ($response->status() === 419 || $response->status() === 401) {
+        if ($response->status() === 419 || $response->status() === 401 || $this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during update of {$fieldName}. Retrying...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -252,6 +1050,7 @@ class EasyEBillingService
                 'name' => $fieldName,
                 'value' => $fieldValue,
             ]);
+            $this->guardAuthenticatedResponse($response);
         }
 
         if ($response->successful()) {
@@ -291,8 +1090,10 @@ class EasyEBillingService
             ],
         ])->asForm()->post($url, $payload);
 
+        $this->guardAuthenticatedResponse($response);
+
         // Retry once on session expiration
-        if ($response->status() === 419 || $response->status() === 401) {
+        if ($response->status() === 419 || $response->status() === 401 || $this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during removeAddressField ({$fieldName}). Retrying...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -306,6 +1107,7 @@ class EasyEBillingService
                     'X-Requested-With' => 'XMLHttpRequest',
                 ],
             ])->asForm()->post($url, $payload);
+            $this->guardAuthenticatedResponse($response);
         }
 
         if ($response->successful()) {
@@ -446,6 +1248,12 @@ class EasyEBillingService
                     }
                     \App\Models\Customer::where('customer_id', $customerId)->update(['billing_pk' => $knownPk]);
                 }
+            } catch (EasyEBillingVerificationRequiredException $e) {
+                $history->update([
+                    'billing_sync_status' => 'failed',
+                    'billing_sync_error' => $e->getMessage(),
+                ]);
+                throw $e;
             } catch (\Throwable $e) {
                 $history->update([
                     'billing_sync_status' => 'failed',
@@ -689,9 +1497,10 @@ class EasyEBillingService
         ]);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
         // Retry once on session expiration or redirect
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during getCustomerStatus for PK: {$pk}. Re-authenticating...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -754,8 +1563,10 @@ class EasyEBillingService
             'value' => (string)$statusValue,
         ]);
 
+        $this->guardAuthenticatedResponse($response);
+
         // Retry once on session expiration or 419
-        if ($response->status() === 419 || $response->status() === 401) {
+        if ($response->status() === 419 || $response->status() === 401 || $this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during status update for {$pk}. Retrying...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -773,6 +1584,7 @@ class EasyEBillingService
                 'name' => 'status',
                 'value' => (string)$statusValue,
             ]);
+            $this->guardAuthenticatedResponse($response);
         }
 
         $cookieJar->save($this->cookieFilePath);
@@ -874,9 +1686,10 @@ class EasyEBillingService
         ])->get($url);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
         // Retry once on session expiration or redirect to login
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during security-deposit fetch for PK: {$pk}. Re-authenticating...");
             $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -1066,9 +1879,10 @@ class EasyEBillingService
         ]);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
         // Retry once on session expiration or redirect to login
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during customer_summary fetch for PK: {$pk}. Re-authenticating...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -1345,9 +2159,10 @@ class EasyEBillingService
             'to' => $toDate,
         ]);
 
-        if (!$response->successful()) {
+        $this->guardAuthenticatedResponse($response);
+        if (!$response->successful() || $this->isLoginPage($response)) {
             // If session expired or CSRF token issue, force re-login and retry once
-            if ($response->status() === 419 || $response->status() === 302) {
+            if ($this->isLoginPage($response) || $response->status() === 302) {
                 $token = $this->login(true);
                 $cookieJar = $this->getCookieJar();
                 $response = Http::withOptions([
@@ -1580,8 +2395,9 @@ class EasyEBillingService
             'submitted' => 'submitted',
         ]);
 
-        if (!$response->successful()) {
-            if ($response->status() === 419 || $response->status() === 302) {
+        $this->guardAuthenticatedResponse($response);
+        if (!$response->successful() || $this->isLoginPage($response)) {
+            if ($this->isLoginPage($response) || $response->status() === 302) {
                 $token = $this->login(true);
                 $cookieJar = $this->getCookieJar();
                 $response = Http::withOptions([
@@ -1772,9 +2588,10 @@ class EasyEBillingService
         ]);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
         // Retry once on session expiration or redirect to login
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during update_bill fetch for PK: {$pk}. Re-authenticating...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -1934,6 +2751,8 @@ class EasyEBillingService
                 if (!empty($existingBillRes['success']) && !empty($existingBillRes['bill'])) {
                     $currentBill = $existingBillRes['bill'];
                 }
+            } catch (EasyEBillingVerificationRequiredException $e) {
+                throw $e;
             } catch (\Throwable $e) {
                 Log::warning("EasyEBilling: Could not pre-fetch current bill for {$lookupId}: " . $e->getMessage());
             }
@@ -2012,9 +2831,10 @@ class EasyEBillingService
         ])->asForm()->post($url, $payload);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
         // Retry on expired session
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             Log::warning("EasyEBilling session expired during update_bill POST for PK: {$pk}. Re-authenticating...");
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
@@ -2074,13 +2894,28 @@ class EasyEBillingService
             return true;
         }
 
-        if ($response->status() === 419 || $response->status() === 401) {
+        if ($this->isAccountSecurityResponse($response)) {
+            return false;
+        }
+
+        if (in_array($response->status(), [401, 419], true)) {
             return true;
         }
 
-        $body = $response->body();
+        $location = strtolower((string)$response->header('Location'));
+        if ($response->status() === 302 && str_contains($location, '/login')) {
+            return true;
+        }
+
+        $body = (string)$response->body();
+        if (str_contains($body, 'Your email or password do not match') ||
+            str_contains($body, 'These credentials do not match')) {
+            return true;
+        }
+
         // The real login form on EasyEBilling has input fields for email and password
-        return str_contains($body, 'name="password"') && (str_contains($body, 'name="email"') || str_contains($body, 'E-Mail Address'));
+        return str_contains($body, 'name="password"') &&
+            (str_contains($body, 'name="email"') || str_contains($body, 'E-Mail Address') || str_contains($body, '/login'));
     }
 
     /**
@@ -2126,8 +2961,9 @@ class EasyEBillingService
         ]);
 
         $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($response);
 
-        if ($response->status() === 419 || $response->status() === 401 || str_contains($response->body(), 'login')) {
+        if ($this->isLoginPage($response)) {
             $token = $this->login(true);
             $cookieJar = $this->getCookieJar();
             $response = Http::withOptions([
@@ -2373,6 +3209,232 @@ class EasyEBillingService
             'pk' => $pk,
             'cus_id' => $cusId,
         ];
+    }
+
+    /**
+     * Fetch complete area-wise customer list from EasyEBilling (/area_wise_customer_list -> /report/customer-info)
+     * and concurrently merge exact per-ID discount values from /all_customer (/all_customer/customer-info).
+     *
+     * @param string $countryId Default 'BD'
+     * @param string $connectedBy Default '-1' (all collectors)
+     * @return array Array of customer records
+     */
+    public function fetchAreaWiseCustomerList(string $countryId = 'BD', string $connectedBy = '-1'): array
+    {
+        @ini_set('memory_limit', '1024M');
+        @set_time_limit(300);
+
+        $token = $this->login();
+        $cookieJar = $this->getCookieJar();
+        $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+        // Step 1: Submit filter form on area_wise_customer_list to prepare session report state
+        $postUrl = "{$this->baseUrl}/area_wise_customer_list";
+        $postResponse = Http::withOptions([
+            'cookies' => $cookieJar,
+            'verify' => false,
+            'timeout' => 60,
+            'headers' => [
+                'User-Agent' => $userAgent,
+                'Referer' => "{$this->baseUrl}/area_wise_customer_list",
+            ],
+        ])->asForm()->post($postUrl, [
+            '_token' => $token,
+            'country_id' => $countryId,
+            'connected_by' => $connectedBy,
+            'submitted' => 'submitted',
+        ]);
+
+        $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($postResponse);
+
+        // If session expired, retry once with fresh login
+        if ($this->isLoginPage($postResponse)) {
+            Log::warning("EasyEBilling session expired during area_wise_customer_list post. Re-authenticating...");
+            $token = $this->login(true);
+            $cookieJar = $this->getCookieJar();
+
+            $postResponse = Http::withOptions([
+                'cookies' => $cookieJar,
+                'verify' => false,
+                'timeout' => 60,
+                'headers' => [
+                    'User-Agent' => $userAgent,
+                    'Referer' => "{$this->baseUrl}/area_wise_customer_list",
+                ],
+            ])->asForm()->post($postUrl, [
+                '_token' => $token,
+                'country_id' => $countryId,
+                'connected_by' => $connectedBy,
+                'submitted' => 'submitted',
+            ]);
+            $cookieJar->save($this->cookieFilePath);
+            $this->guardAuthenticatedResponse($postResponse);
+        }
+
+        // Step 2: Concurrently fetch /report/customer-info (main records) and /all_customer/customer-info (ID -> discount)
+        $cols = [
+            ['data' => 'id', 'name' => 'id', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'name', 'name' => 'name', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'mobile', 'name' => 'mobile', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'address', 'name' => 'address', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'monthly_rent', 'name' => 'monthly_rent', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'total_due', 'name' => 'total_due', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+        ];
+
+        $allCustomerCols = [
+            ['data' => 'serial', 'name' => '', 'searchable' => 'false', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'id', 'name' => '', 'searchable' => 'true', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'discount', 'name' => '', 'searchable' => 'false', 'orderable' => 'true', 'search' => ['value' => '', 'regex' => 'false']],
+        ];
+
+        $reportUrl = "{$this->baseUrl}/report/customer-info";
+        $allCustomerUrl = "{$this->baseUrl}/all_customer/customer-info";
+
+        $runPool = function (string $activeToken, $activeJar) use ($cols, $allCustomerCols, $reportUrl, $allCustomerUrl, $userAgent) {
+            return Http::pool(fn (\Illuminate\Http\Client\Pool $pool) => [
+                $pool->as('area')->withOptions([
+                    'cookies' => $activeJar,
+                    'verify' => false,
+                    'timeout' => 120,
+                    'headers' => [
+                        'User-Agent' => $userAgent,
+                        'X-Requested-With' => 'XMLHttpRequest',
+                        'Referer' => "{$this->baseUrl}/area_wise_customer_list",
+                    ],
+                ])->get($reportUrl, [
+                    '_token' => $activeToken,
+                    'draw' => 1,
+                    'start' => 0,
+                    'length' => 25000,
+                    'order' => [['column' => '5', 'dir' => 'asc']],
+                    'columns' => $cols,
+                ]),
+                $pool->as('all_cust')->withOptions([
+                    'cookies' => $activeJar,
+                    'verify' => false,
+                    'timeout' => 120,
+                    'headers' => [
+                        'User-Agent' => $userAgent,
+                        'X-Requested-With' => 'XMLHttpRequest',
+                        'Referer' => "{$this->baseUrl}/all_customer",
+                    ],
+                ])->asForm()->post($allCustomerUrl, [
+                    '_token' => $activeToken,
+                    'draw' => 1,
+                    'columns' => $allCustomerCols,
+                    'order' => [['column' => 0, 'dir' => 'asc']],
+                    'start' => 0,
+                    'length' => -1,
+                    'search' => ['value' => '', 'regex' => 'false'],
+                    'request_is_merchant_company_customer' => 0,
+                    'product_count' => 0,
+                    'table_name' => 'All Customer List',
+                    'category' => 'catv',
+                    'sub_company' => 0,
+                    'only_tmp_dis_cus' => 0,
+                    'pppActiveCusArr' => '[]',
+                    'collection_type' => '',
+                ]),
+            ]);
+        };
+
+        $responses = $runPool($token, $cookieJar);
+        $cookieJar->save($this->cookieFilePath);
+
+        $reportResponse = $responses['area'] ?? null;
+        $allCustResponse = $responses['all_cust'] ?? null;
+
+        if ($reportResponse instanceof \Throwable) {
+            throw new \Exception("EasyEBilling report request error: " . $reportResponse->getMessage());
+        }
+
+        $this->guardAuthenticatedResponse($reportResponse);
+        if (!($allCustResponse instanceof \Throwable)) {
+            $this->guardAuthenticatedResponse($allCustResponse);
+        }
+
+        // Retry pool once if session expired
+        if ($this->isLoginPage($reportResponse) || (!($allCustResponse instanceof \Throwable) && $this->isLoginPage($allCustResponse))) {
+            Log::warning("EasyEBilling session expired during customer-info pool. Re-authenticating...");
+            $token = $this->login(true);
+            $cookieJar = $this->getCookieJar();
+
+            Http::withOptions([
+                'cookies' => $cookieJar,
+                'verify' => false,
+                'timeout' => 60,
+                'headers' => [
+                    'User-Agent' => $userAgent,
+                    'Referer' => "{$this->baseUrl}/area_wise_customer_list",
+                ],
+            ])->asForm()->post($postUrl, [
+                '_token' => $token,
+                'country_id' => $countryId,
+                'connected_by' => $connectedBy,
+                'submitted' => 'submitted',
+            ]);
+
+            $responses = $runPool($token, $cookieJar);
+            $cookieJar->save($this->cookieFilePath);
+
+            $reportResponse = $responses['area'] ?? null;
+            $allCustResponse = $responses['all_cust'] ?? null;
+
+            if ($reportResponse instanceof \Throwable) {
+                throw new \Exception("EasyEBilling report request error: " . $reportResponse->getMessage());
+            }
+
+            $this->guardAuthenticatedResponse($reportResponse);
+            if (!($allCustResponse instanceof \Throwable)) {
+                $this->guardAuthenticatedResponse($allCustResponse);
+            }
+        }
+
+        if (!$reportResponse->successful()) {
+            throw new \Exception("EasyEBilling report endpoint error: Status {$reportResponse->status()} - {$reportResponse->body()}");
+        }
+
+        $json = $reportResponse->json();
+        $records = $json['data'] ?? [];
+        unset($json, $reportResponse);
+
+        // Build O(1) Customer ID -> Discount map from /all_customer/customer-info
+        $discountMap = [];
+        if ($allCustResponse instanceof \Throwable) {
+            Log::warning("EasyEBilling /all_customer/customer-info pool error: " . $allCustResponse->getMessage());
+        } elseif ($allCustResponse && $allCustResponse->successful()) {
+            $allJson = $allCustResponse->json();
+            foreach ($allJson['data'] ?? [] as $row) {
+                $idKey = strtoupper(trim(strip_tags((string)($row['id'] ?? $row['c_id'] ?? ''))));
+                if ($idKey === '') {
+                    continue;
+                }
+                $rawDisc = strip_tags((string)($row['discount'] ?? '0'));
+                $discountMap[$idKey] = (float)preg_replace('/[^0-9.-]/', '', $rawDisc);
+            }
+            unset($allJson);
+        } else {
+            Log::warning("EasyEBilling /all_customer/customer-info returned HTTP " . ($allCustResponse ? $allCustResponse->status() : 'null'));
+        }
+        unset($allCustResponse, $responses);
+
+        if (!empty($discountMap)) {
+            $matchedCount = 0;
+            foreach ($records as &$rec) {
+                $idKey = strtoupper(trim(strip_tags((string)($rec['id'] ?? $rec['c_id'] ?? ''))));
+                if ($idKey !== '' && array_key_exists($idKey, $discountMap)) {
+                    $rec['all_customer_discount'] = $discountMap[$idKey];
+                    $matchedCount++;
+                }
+            }
+            unset($rec);
+            Log::info("EasyEBilling: Merged /all_customer discounts for {$matchedCount}/" . count($records) . " records.");
+        }
+
+        Log::info("EasyEBilling: Successfully fetched " . count($records) . " records from area_wise_customer_list.");
+
+        return $records;
     }
 }
 

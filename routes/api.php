@@ -91,6 +91,13 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/auth/me', [AuthController::class, 'me']);
     Route::put('/auth/profile', [AuthController::class, 'updateProfile']);
     Route::put('/auth/change-password', [AuthController::class, 'changePassword']);
+    Route::get('/auth/easyebilling', [AuthController::class, 'getEasyebillingSettings']);
+    Route::put('/auth/easyebilling', [AuthController::class, 'updateEasyebillingSettings']);
+    Route::post('/auth/easyebilling/test', [AuthController::class, 'testEasyebillingSettings']);
+    Route::get('/auth/easyebilling/verification', [AuthController::class, 'getEasyebillingVerificationStatus']);
+    Route::post('/auth/easyebilling/send-otp', [AuthController::class, 'sendEasyebillingOtp']);
+    Route::post('/auth/easyebilling/verify-otp', [AuthController::class, 'verifyEasyebillingOtp']);
+    Route::delete('/auth/easyebilling', [AuthController::class, 'deleteEasyebillingSettings']);
     Route::get('/auth/users', [AuthController::class, 'getAllUsers']);
     Route::post('/auth/users', [AuthController::class, 'createUser']);
     Route::put('/auth/users/{id}/role', [AuthController::class, 'updateUserRole']);
@@ -98,6 +105,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Excel Engine & History & Interactive Editing
     Route::post('/excel/process', [ExcelProcessingController::class, 'process']);
+    Route::post('/excel/sync-easyebilling', [ExcelProcessingController::class, 'syncFromEasyEBilling']);
     Route::get('/excel/history', [ExcelProcessingController::class, 'history']);
     Route::get('/excel/history-analytics', [ExcelProcessingController::class, 'historyAnalytics']);
     Route::get('/excel/history-report-export', [ExcelProcessingController::class, 'exportHistoryReport']);
@@ -118,6 +126,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/excel/customer-summary/{id?}', [ExcelProcessingController::class, 'getCustomerSummary']);
     Route::get('/excel/monthly-comparison-report', [ExcelProcessingController::class, 'getMonthlyComparisonReport']);
     Route::get('/excel/export-comparison-report', [ExcelProcessingController::class, 'exportMonthlyComparisonReport']);
+    Route::get('/excel/target-decrease-report', [ExcelProcessingController::class, 'getTargetDecreaseReport']);
     Route::get('/excel/search-customers', [ExcelProcessingController::class, 'searchCustomers']);
     Route::post('/excel/update-customer-record', [ExcelProcessingController::class, 'updateCustomer']);
     Route::get('/excel/lookup-options', [ExcelProcessingController::class, 'getLookupOptions']);
@@ -125,6 +134,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/excel/all-history-logs', [ExcelProcessingController::class, 'getAllHistoryLogs']);
     Route::get('/excel/customer-update-months', [ExcelProcessingController::class, 'getCustomerUpdateMonths']);
     Route::get('/excel/customer-update-report', [ExcelProcessingController::class, 'getCustomerUpdateReport']);
+    Route::delete('/excel/customer-update-report/{id}', [ExcelProcessingController::class, 'deleteCustomerUpdateLog']);
+    Route::post('/excel/customer-update-report/delete-bulk', [ExcelProcessingController::class, 'deleteCustomerUpdateLogsBulk']);
+    Route::post('/excel/customer-update-report/clear', [ExcelProcessingController::class, 'clearCustomerUpdateLogs']);
     Route::get('/excel/customer-update-export', [ExcelProcessingController::class, 'exportCustomerUpdateReport']);
 
     // Area CRUD Management

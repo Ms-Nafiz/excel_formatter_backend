@@ -1646,29 +1646,68 @@ class ExcelFormattingService
             $records[] = $rowRecord;
         }
 
-        // Upsert Master Customer profiles
+        // Upsert Master Customer profiles in bulk (1 SELECT + chunked INSERT + single transaction UPDATE for changed rows only)
         if (!empty($masterProfiles)) {
+            $profileIds = array_keys($masterProfiles);
+            $existingCustomers = Customer::whereIn('customer_id', $profileIds)
+                ->get()
+                ->keyBy('customer_id');
+
+            $toInsert = [];
+            $toUpdate = [];
+
             foreach ($masterProfiles as $cid => $prof) {
-                Customer::updateOrCreate(
-                    ['customer_id' => $cid],
-                    array_filter([
-                        'full_name'      => $prof['full_name'],
-                        'customer_type'  => $prof['customer_type'],
-                        'category'       => $prof['category'],
-                        'status'         => $prof['status'],
-                        'collector_name' => $prof['collector_name'],
-                        'area_name'      => $prof['area_name'],
-                        'building_name'  => $prof['building_name'],
-                        'house_no'       => $prof['house_no'],
-                        'flat_no'        => $prof['flat_no'],
-                        'add_combined'   => $prof['add_combined'],
-                        'raw_data_json'  => $prof['raw_data_json'],
-                    ])
-                );
+                $existing = $existingCustomers->get($cid);
+                if (!$existing) {
+                    $toInsert[] = $prof;
+                    continue;
+                }
+
+                $updates = array_filter([
+                    'full_name'      => $prof['full_name'],
+                    'customer_type'  => $prof['customer_type'],
+                    'category'       => $prof['category'],
+                    'status'         => $prof['status'],
+                    'collector_name' => $prof['collector_name'],
+                    'area_name'      => $prof['area_name'],
+                    'building_name'  => $prof['building_name'],
+                    'house_no'       => $prof['house_no'],
+                    'flat_no'        => $prof['flat_no'],
+                    'add_combined'   => $prof['add_combined'],
+                    'raw_data_json'  => $prof['raw_data_json'],
+                ]);
+
+                // Skip DB write if nothing changed
+                $changed = [];
+                foreach ($updates as $col => $newVal) {
+                    $oldVal = $col === 'raw_data_json'
+                        ? json_encode($existing->raw_data_json)
+                        : $existing->{$col};
+                    if ((string)$oldVal !== (string)$newVal) {
+                        $changed[$col] = $newVal;
+                    }
+                }
+
+                if (!empty($changed)) {
+                    $changed['updated_at'] = $nowStr;
+                    $toUpdate[$existing->id] = $changed;
+                }
             }
+
+            DB::transaction(function () use ($toInsert, $toUpdate) {
+                foreach (array_chunk($toInsert, 500) as $chunk) {
+                    DB::table('customers')->insert($chunk);
+                }
+
+                foreach ($toUpdate as $custPk => $changedCols) {
+                    DB::table('customers')->where('id', $custPk)->update($changedCols);
+                }
+            });
         }
 
-        $masterMap = Customer::pluck('id', 'customer_id')->toArray();
+        $masterMap = !empty($masterProfiles)
+            ? Customer::whereIn('customer_id', array_keys($masterProfiles))->pluck('id', 'customer_id')->toArray()
+            : [];
 
         foreach ($records as $rec) {
             $mbRec = $rec;
@@ -2515,6 +2554,7 @@ class ExcelFormattingService
             'add_combined' => $address,
             'monthly_rent' => (float)$rec->monthly_rent,
             'previous_dues' => (float)$rec->previous_dues,
+            'target' => (float)$rec->target > 0 ? (float)$rec->target : (max(0.0, (float)$rec->monthly_rent - ((float)$rec->advance + (float)($rec->discount ?? 0))) + ((float)$rec->previous_dues * 0.5)),
             'billing_month' => $rec->billing_month,
             'status' => $rec->status,
         ];
@@ -3008,5 +3048,278 @@ class ExcelFormattingService
         }
 
         return true;
+    }
+
+    /**
+     * Generate detailed collector-wise and area-wise customer and revenue decrease report
+     */
+    public function getCustomerDecreaseReport(string $baseMonth, string $compareMonth, ?int $userId = null): array
+    {
+        // Guard: Base Month (Month A) must always be chronologically earlier than Compare Month (Month B)
+        $timeBase = strtotime("1 " . $baseMonth);
+        $timeCompare = strtotime("1 " . $compareMonth);
+        if ($timeBase && $timeCompare && $timeBase > $timeCompare) {
+            $temp = $baseMonth;
+            $baseMonth = $compareMonth;
+            $compareMonth = $temp;
+        }
+
+        $baseQuery = CustomerMonthlyBilling::with(['processedFile', 'customer'])
+            ->where('billing_month', $baseMonth)
+            ->where('status', 'Active');
+        if ($userId) {
+            $baseQuery->whereHas('processedFile', function($q) use ($userId) {
+                $q->where('user_id', $userId);
+            });
+        }
+        $baseRecords = $baseQuery->get();
+
+        $compareQuery = CustomerMonthlyBilling::with(['processedFile', 'customer'])
+            ->where('billing_month', $compareMonth)
+            ->where('status', 'Active');
+        if ($userId) {
+            $compareQuery->whereHas('processedFile', function($q) use ($userId) {
+                $q->where('user_id', $userId);
+            });
+        }
+        $compareRecords = $compareQuery->get();
+
+        $mapBase = [];
+        foreach ($baseRecords as $rec) {
+            $key = $this->extractCustomerUniqueKey($rec);
+            if ($key && !isset($mapBase[$key])) {
+                $mapBase[$key] = $rec;
+            }
+        }
+
+        $mapCompare = [];
+        foreach ($compareRecords as $rec) {
+            $key = $this->extractCustomerUniqueKey($rec);
+            if ($key && !isset($mapCompare[$key])) {
+                $mapCompare[$key] = $rec;
+            }
+        }
+
+        // Identify Disconnected / Dropped Customers (in Base Month, but absent in Compare Month)
+        $droppedCustomers = [];
+        foreach ($mapBase as $key => $rec) {
+            if (!isset($mapCompare[$key])) {
+                $formatted = $this->formatComparisonRecordItem($rec);
+                $rent = (float)$rec->monthly_rent;
+                $adv = (float)$rec->advance;
+                $dues = (float)$rec->previous_dues;
+                $discount = (float)($rec->discount ?? 0.0);
+                $actualBill = max(0.0, $rent - ($adv + $discount));
+                $fifty = $dues * 0.5;
+                $target = (float)$rec->target > 0 ? (float)$rec->target : ($actualBill + $fifty);
+                $formatted['target'] = $target;
+                $droppedCustomers[] = $formatted;
+            }
+        }
+
+        usort($droppedCustomers, fn($a, $b) => strcmp($a['full_name'], $b['full_name']));
+
+        // Group dropped customers by collector and area for fast lookup
+        $droppedByCollector = [];
+        $droppedByArea = [];
+        foreach ($droppedCustomers as $dc) {
+            $cName = $dc['collector_name'] ?: 'Unassigned';
+            $aName = $dc['area_name'] ?: 'Unassigned';
+            $droppedByCollector[$cName][] = $dc;
+            $droppedByArea[$aName][] = $dc;
+        }
+
+        // Collector Wise Stats
+        $collectorStats = [];
+
+        foreach ($baseRecords as $rec) {
+            $cName = $rec->collector_name ?: 'Unassigned';
+            if (!isset($collectorStats[$cName])) {
+                $collectorStats[$cName] = [
+                    'collector_name' => $cName,
+                    'base_customer_count' => 0,
+                    'base_rent' => 0.0,
+                    'base_target' => 0.0,
+                    'compare_customer_count' => 0,
+                    'compare_rent' => 0.0,
+                    'compare_target' => 0.0,
+                    'dropped_count' => 0,
+                    'lost_rent' => 0.0,
+                    'lost_target' => 0.0,
+                ];
+            }
+            $rent = (float)$rec->monthly_rent;
+            $dues = (float)$rec->previous_dues;
+            $adv = (float)$rec->advance;
+            $discount = (float)($rec->discount ?? 0.0);
+            $actualBill = max(0.0, $rent - ($adv + $discount));
+            $target = (float)$rec->target > 0 ? (float)$rec->target : ($actualBill + ($dues * 0.5));
+
+            $collectorStats[$cName]['base_customer_count']++;
+            $collectorStats[$cName]['base_rent'] += $rent;
+            $collectorStats[$cName]['base_target'] += $target;
+        }
+
+        foreach ($compareRecords as $rec) {
+            $cName = $rec->collector_name ?: 'Unassigned';
+            if (!isset($collectorStats[$cName])) {
+                $collectorStats[$cName] = [
+                    'collector_name' => $cName,
+                    'base_customer_count' => 0,
+                    'base_rent' => 0.0,
+                    'base_target' => 0.0,
+                    'compare_customer_count' => 0,
+                    'compare_rent' => 0.0,
+                    'compare_target' => 0.0,
+                    'dropped_count' => 0,
+                    'lost_rent' => 0.0,
+                    'lost_target' => 0.0,
+                ];
+            }
+            $rent = (float)$rec->monthly_rent;
+            $dues = (float)$rec->previous_dues;
+            $adv = (float)$rec->advance;
+            $discount = (float)($rec->discount ?? 0.0);
+            $actualBill = max(0.0, $rent - ($adv + $discount));
+            $target = (float)$rec->target > 0 ? (float)$rec->target : ($actualBill + ($dues * 0.5));
+
+            $collectorStats[$cName]['compare_customer_count']++;
+            $collectorStats[$cName]['compare_rent'] += $rent;
+            $collectorStats[$cName]['compare_target'] += $target;
+        }
+
+        foreach ($collectorStats as $cName => &$cData) {
+            $cData['customer_diff'] = $cData['compare_customer_count'] - $cData['base_customer_count'];
+            $cData['rent_diff'] = round($cData['compare_rent'] - $cData['base_rent'], 2);
+            $cData['target_diff'] = round($cData['compare_target'] - $cData['base_target'], 2);
+            $cData['dropped_count'] = isset($droppedByCollector[$cName]) ? count($droppedByCollector[$cName]) : 0;
+            $cData['lost_rent'] = isset($droppedByCollector[$cName]) ? round(array_sum(array_column($droppedByCollector[$cName], 'monthly_rent')), 2) : 0.0;
+            $cData['lost_target'] = isset($droppedByCollector[$cName]) ? round(array_sum(array_column($droppedByCollector[$cName], 'target')), 2) : 0.0;
+            $cData['is_decreased'] = ($cData['customer_diff'] < 0 || $cData['rent_diff'] < 0 || $cData['target_diff'] < 0 || $cData['dropped_count'] > 0);
+        }
+        unset($cData);
+
+        // Sort: collectors with greatest customer drop first, then target drop
+        uasort($collectorStats, function($a, $b) {
+            if ($a['customer_diff'] !== $b['customer_diff']) {
+                return $a['customer_diff'] <=> $b['customer_diff'];
+            }
+            return $a['target_diff'] <=> $b['target_diff'];
+        });
+
+        // Area Wise Stats
+        $areaStats = [];
+        foreach ($baseRecords as $rec) {
+            $aName = trim((string)$rec->area_name) ?: 'Unassigned';
+            if (!isset($areaStats[$aName])) {
+                $areaStats[$aName] = [
+                    'area_name' => $aName,
+                    'base_customer_count' => 0,
+                    'base_rent' => 0.0,
+                    'base_target' => 0.0,
+                    'compare_customer_count' => 0,
+                    'compare_rent' => 0.0,
+                    'compare_target' => 0.0,
+                    'dropped_count' => 0,
+                    'lost_rent' => 0.0,
+                    'lost_target' => 0.0,
+                ];
+            }
+            $rent = (float)$rec->monthly_rent;
+            $dues = (float)$rec->previous_dues;
+            $adv = (float)$rec->advance;
+            $discount = (float)($rec->discount ?? 0.0);
+            $actualBill = max(0.0, $rent - ($adv + $discount));
+            $target = (float)$rec->target > 0 ? (float)$rec->target : ($actualBill + ($dues * 0.5));
+
+            $areaStats[$aName]['base_customer_count']++;
+            $areaStats[$aName]['base_rent'] += $rent;
+            $areaStats[$aName]['base_target'] += $target;
+        }
+
+        foreach ($compareRecords as $rec) {
+            $aName = trim((string)$rec->area_name) ?: 'Unassigned';
+            if (!isset($areaStats[$aName])) {
+                $areaStats[$aName] = [
+                    'area_name' => $aName,
+                    'base_customer_count' => 0,
+                    'base_rent' => 0.0,
+                    'base_target' => 0.0,
+                    'compare_customer_count' => 0,
+                    'compare_rent' => 0.0,
+                    'compare_target' => 0.0,
+                    'dropped_count' => 0,
+                    'lost_rent' => 0.0,
+                    'lost_target' => 0.0,
+                ];
+            }
+            $rent = (float)$rec->monthly_rent;
+            $dues = (float)$rec->previous_dues;
+            $adv = (float)$rec->advance;
+            $discount = (float)($rec->discount ?? 0.0);
+            $actualBill = max(0.0, $rent - ($adv + $discount));
+            $target = (float)$rec->target > 0 ? (float)$rec->target : ($actualBill + ($dues * 0.5));
+
+            $areaStats[$aName]['compare_customer_count']++;
+            $areaStats[$aName]['compare_rent'] += $rent;
+            $areaStats[$aName]['compare_target'] += $target;
+        }
+
+        foreach ($areaStats as $aName => &$aData) {
+            $aData['customer_diff'] = $aData['compare_customer_count'] - $aData['base_customer_count'];
+            $aData['rent_diff'] = round($aData['compare_rent'] - $aData['base_rent'], 2);
+            $aData['target_diff'] = round($aData['compare_target'] - $aData['base_target'], 2);
+            $aData['dropped_count'] = isset($droppedByArea[$aName]) ? count($droppedByArea[$aName]) : 0;
+            $aData['lost_rent'] = isset($droppedByArea[$aName]) ? round(array_sum(array_column($droppedByArea[$aName], 'monthly_rent')), 2) : 0.0;
+            $aData['lost_target'] = isset($droppedByArea[$aName]) ? round(array_sum(array_column($droppedByArea[$aName], 'target')), 2) : 0.0;
+            $aData['is_decreased'] = ($aData['customer_diff'] < 0 || $aData['rent_diff'] < 0 || $aData['target_diff'] < 0 || $aData['dropped_count'] > 0);
+        }
+        unset($aData);
+
+        uasort($areaStats, function($a, $b) {
+            if ($a['customer_diff'] !== $b['customer_diff']) {
+                return $a['customer_diff'] <=> $b['customer_diff'];
+            }
+            return $a['target_diff'] <=> $b['target_diff'];
+        });
+
+        // Totals & KPI Aggregates
+        $baseTotalCust = count($baseRecords);
+        $compareTotalCust = count($compareRecords);
+        $totalCustDiff = $compareTotalCust - $baseTotalCust;
+
+        $baseTotalRent = round(array_sum(array_column(array_values($collectorStats), 'base_rent')), 2);
+        $compareTotalRent = round(array_sum(array_column(array_values($collectorStats), 'compare_rent')), 2);
+        $totalRentDiff = round($compareTotalRent - $baseTotalRent, 2);
+
+        $baseTotalTarget = round(array_sum(array_column(array_values($collectorStats), 'base_target')), 2);
+        $compareTotalTarget = round(array_sum(array_column(array_values($collectorStats), 'compare_target')), 2);
+        $totalTargetDiff = round($compareTotalTarget - $baseTotalTarget, 2);
+
+        $totalDroppedCount = count($droppedCustomers);
+        $totalLostRent = round(array_sum(array_column($droppedCustomers, 'monthly_rent')), 2);
+        $totalLostTarget = round(array_sum(array_column($droppedCustomers, 'target')), 2);
+
+        return [
+            'base_month' => $baseMonth,
+            'compare_month' => $compareMonth,
+            'summary' => [
+                'base_total_customers' => $baseTotalCust,
+                'compare_total_customers' => $compareTotalCust,
+                'total_customer_diff' => $totalCustDiff,
+                'base_total_rent' => $baseTotalRent,
+                'compare_total_rent' => $compareTotalRent,
+                'total_rent_diff' => $totalRentDiff,
+                'base_total_target' => $baseTotalTarget,
+                'compare_total_target' => $compareTotalTarget,
+                'total_target_diff' => $totalTargetDiff,
+                'total_dropped_count' => $totalDroppedCount,
+                'total_lost_rent' => $totalLostRent,
+                'total_lost_target' => $totalLostTarget,
+            ],
+            'collector_stats' => array_values($collectorStats),
+            'area_stats' => array_values($areaStats),
+            'dropped_customers' => $droppedCustomers,
+        ];
     }
 }
