@@ -3436,6 +3436,242 @@ class EasyEBillingService
 
         return $records;
     }
+
+    /**
+     * Fetch collection details from EasyEBilling /area_wise_collection_report.
+     *
+     * Defaults: country_id = 'BD' (Bangladesh), collector = '-1' (Select Collector / all),
+     * connected_by = '-1' (Select / all), area ('0') = '-1' (Select Area / all).
+     *
+     * @return array{records: array, records_total: int, total_collection: float, from: string, to: string}
+     */
+    public function fetchAreaWiseCollectionReport(
+        string $fromDate,
+        string $toDate,
+        string $countryId = 'BD',
+        string $collector = '-1',
+        string $connectedBy = '-1'
+    ): array {
+        @ini_set('memory_limit', '1024M');
+        @set_time_limit(300);
+
+        $normalizeToDmy = function (string $val): string {
+            $trimmed = trim($val);
+            if ($trimmed === '') {
+                return \Carbon\Carbon::now()->format('d-m-Y');
+            }
+            if (preg_match('/^\d{2}-\d{2}-\d{4}$/', $trimmed)) {
+                return $trimmed;
+            }
+            return \Carbon\Carbon::parse($trimmed)->format('d-m-Y');
+        };
+
+        $fromDmy = $normalizeToDmy($fromDate);
+        $toDmy = $normalizeToDmy($toDate);
+
+        $token = $this->login();
+        $cookieJar = $this->getCookieJar();
+        $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+        $submitFilterForm = function (string $activeToken, $activeJar) use ($fromDmy, $toDmy, $countryId, $collector, $connectedBy, $userAgent) {
+            return Http::withOptions([
+                'cookies' => $activeJar,
+                'verify' => false,
+                'timeout' => 60,
+                'headers' => [
+                    'User-Agent' => $userAgent,
+                    'Referer' => "{$this->baseUrl}/area_wise_collection_report",
+                    'Origin' => $this->baseUrl,
+                ],
+            ])->asForm()->post("{$this->baseUrl}/area_wise_collection_report_list", [
+                '_token' => $activeToken,
+                'from' => $fromDmy,
+                'to' => $toDmy,
+                'connected_by' => $connectedBy,
+                'collector' => $collector,
+                'country_id' => $countryId,
+                '0' => '-1',
+                'submitted' => 'submitted',
+            ]);
+        };
+
+        $postResponse = $submitFilterForm($token, $cookieJar);
+        $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($postResponse);
+
+        if ($this->isLoginPage($postResponse) || $postResponse->status() === 419) {
+            Log::warning("EasyEBilling session/CSRF expired during area_wise_collection_report_list post. Re-authenticating...");
+            $token = $this->login(true);
+            $cookieJar = $this->getCookieJar();
+            $postResponse = $submitFilterForm($token, $cookieJar);
+            $cookieJar->save($this->cookieFilePath);
+            $this->guardAuthenticatedResponse($postResponse);
+        }
+
+        if (!$postResponse->successful() && $postResponse->status() !== 302) {
+            throw new \Exception("EasyEBilling collection filter request failed: HTTP " . $postResponse->status());
+        }
+
+        $activeToken = $this->extractCsrfToken($postResponse->body()) ?: $token;
+
+        $cols = [
+            ['data' => 'c_id', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'date', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'user_name', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'address', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'cas', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'box', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'amount', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'inv_no', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'collected_by', 'name' => '', 'searchable' => 'true', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+            ['data' => 'print', 'name' => '', 'searchable' => 'false', 'orderable' => 'false', 'search' => ['value' => '', 'regex' => 'false']],
+        ];
+
+        $fetchAjaxPage = function (string $reqToken, $reqJar, int $start = 0, int $length = 25000) use ($cols, $userAgent) {
+            return Http::withOptions([
+                'cookies' => $reqJar,
+                'verify' => false,
+                'timeout' => 120,
+                'headers' => [
+                    'User-Agent' => $userAgent,
+                    'X-Requested-With' => 'XMLHttpRequest',
+                    'Accept' => 'application/json, text/javascript, */*; q=0.01',
+                    'Referer' => "{$this->baseUrl}/area_wise_collection_report_list",
+                ],
+            ])->get("{$this->baseUrl}/area-wise-collection-info", [
+                '_token' => $reqToken,
+                'draw' => 1,
+                'start' => $start,
+                'length' => $length,
+                'columns' => $cols,
+                'search' => ['value' => '', 'regex' => 'false'],
+            ]);
+        };
+
+        $infoResponse = $fetchAjaxPage($activeToken, $cookieJar, 0, 25000);
+        $cookieJar->save($this->cookieFilePath);
+        $this->guardAuthenticatedResponse($infoResponse);
+
+        if ($this->isLoginPage($infoResponse) || $infoResponse->status() === 419) {
+            Log::warning("EasyEBilling session expired during /area-wise-collection-info fetch. Re-authenticating...");
+            $token = $this->login(true);
+            $cookieJar = $this->getCookieJar();
+            $postResponse = $submitFilterForm($token, $cookieJar);
+            $cookieJar->save($this->cookieFilePath);
+            $this->guardAuthenticatedResponse($postResponse);
+
+            $activeToken = $this->extractCsrfToken($postResponse->body()) ?: $token;
+            $infoResponse = $fetchAjaxPage($activeToken, $cookieJar, 0, 25000);
+            $cookieJar->save($this->cookieFilePath);
+            $this->guardAuthenticatedResponse($infoResponse);
+        }
+
+        if (!$infoResponse->successful()) {
+            throw new \Exception("EasyEBilling collection info endpoint error: HTTP " . $infoResponse->status());
+        }
+
+        $json = $infoResponse->json();
+        if (!is_array($json)) {
+            throw new \Exception("EasyEBilling returned an invalid response while fetching collection records.");
+        }
+
+        $rawRows = $json['data'] ?? [];
+        $recordsTotal = (int)($json['recordsTotal'] ?? count($rawRows));
+        $reportedTotalCollection = isset($rawRows[0]['summation_data']['total_collection'])
+            ? (float)$rawRows[0]['summation_data']['total_collection']
+            : null;
+
+        // Fetch any remaining pages if recordsTotal exceeds initial page size
+        $offset = count($rawRows);
+        while ($offset > 0 && $offset < $recordsTotal) {
+            $nextRes = $fetchAjaxPage($activeToken, $cookieJar, $offset, 25000);
+            $cookieJar->save($this->cookieFilePath);
+            $this->guardAuthenticatedResponse($nextRes);
+            if (!$nextRes->successful()) {
+                break;
+            }
+            $nextJson = $nextRes->json();
+            $nextRows = $nextJson['data'] ?? [];
+            if (empty($nextRows)) {
+                break;
+            }
+            $rawRows = array_merge($rawRows, $nextRows);
+            $offset += count($nextRows);
+        }
+
+        $normalized = [];
+        $computedSum = 0.0;
+
+        foreach ($rawRows as $idx => $row) {
+            $cId = trim(strip_tags((string)($row['c_id'] ?? '')));
+            $dateLabel = trim(strip_tags((string)($row['date'] ?? '')));
+            $userName = trim(strip_tags((string)($row['user_name'] ?? '')));
+            $address = trim(strip_tags((string)($row['address'] ?? '')));
+            $rawAmt = $row['amount'] ?? 0;
+            $amount = is_numeric($rawAmt)
+                ? (float)$rawAmt
+                : (float)preg_replace('/[^0-9.-]/', '', strip_tags((string)$rawAmt));
+            $collectedBy = trim(strip_tags((string)($row['collected_by'] ?? '')));
+            if ($collectedBy === '') {
+                $collectedBy = 'Unassigned';
+            }
+
+            $ebId = trim((string)($row['_id'] ?? ''));
+            if ($ebId === '') {
+                $ebId = 'eb_' . md5($cId . '|' . $dateLabel . '|' . $amount . '|' . $collectedBy . '|' . $idx);
+            }
+
+            $collectedAt = null;
+            if ($dateLabel !== '') {
+                try {
+                    $collectedAt = \Carbon\Carbon::parse($dateLabel);
+                } catch (\Throwable $e) {
+                    $collectedAt = null;
+                }
+            }
+            if (!$collectedAt && !empty($row['created_at']) && is_numeric($row['created_at'])) {
+                try {
+                    $collectedAt = \Carbon\Carbon::createFromTimestamp((int)$row['created_at']);
+                } catch (\Throwable $e) {
+                    $collectedAt = null;
+                }
+            }
+
+            $areaName = null;
+            if (!empty($row['customer']['area']) && is_string($row['customer']['area'])) {
+                $areaName = ucwords(trim($row['customer']['area']));
+            }
+
+            $normalized[] = [
+                'easyebilling_id' => $ebId,
+                'customer_id' => $cId,
+                'customer_name' => $userName !== '' ? $userName : null,
+                'address' => $address !== '' ? $address : null,
+                'area_name' => $areaName,
+                'collected_date_label' => $dateLabel !== '' ? $dateLabel : ($collectedAt ? $collectedAt->format('j M Y, h:i A') : null),
+                'collected_at' => $collectedAt ? $collectedAt->format('Y-m-d H:i:s') : null,
+                'collection_date' => $collectedAt ? $collectedAt->format('Y-m-d') : null,
+                'amount' => $amount,
+                'collected_by' => $collectedBy,
+                'cas' => trim(strip_tags((string)($row['cas'] ?? ''))) ?: null,
+                'box' => trim(strip_tags((string)($row['box'] ?? ''))) ?: null,
+                'inv_no' => trim(strip_tags((string)($row['inv_no'] ?? ''))) ?: null,
+                'unique_code' => trim(strip_tags((string)($row['uniqueId'] ?? ''))) ?: null,
+            ];
+
+            $computedSum += $amount;
+        }
+
+        Log::info("EasyEBilling: Successfully fetched " . count($normalized) . " collection records ({$fromDmy} to {$toDmy}).");
+
+        return [
+            'records' => $normalized,
+            'records_total' => $recordsTotal,
+            'total_collection' => $reportedTotalCollection ?? $computedSum,
+            'from' => $fromDmy,
+            'to' => $toDmy,
+        ];
+    }
 }
 
 

@@ -169,6 +169,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/collections/achievement', [CustomerCollectionController::class, 'getAchievementReport']);
     Route::get('/collections/export-achievement', [CustomerCollectionController::class, 'exportAchievementReport']);
 
+    // EasyEBilling Area Wise Collection Report Sync, Summary & Editable Method
+    Route::get('/collections/easyebilling', [CustomerCollectionController::class, 'getEasyebillingCollections']);
+    Route::post('/collections/easyebilling/sync', [CustomerCollectionController::class, 'syncEasyebillingCollections']);
+    Route::patch('/collections/easyebilling/{id}/method', [CustomerCollectionController::class, 'updateEasyebillingMethod']);
+    Route::get('/collections/easyebilling/export', [CustomerCollectionController::class, 'exportEasyebillingCollections']);
+    Route::post('/collections/easyebilling/receive', [CustomerCollectionController::class, 'saveCollectorReceive']);
+    Route::delete('/collections/easyebilling/receive/{id}', [CustomerCollectionController::class, 'deleteCollectorReceive']);
+
     // EasyEBilling Integration & Update Audit Synchronization
     Route::get('/billing/status', [EasyEBillingController::class, 'testConnection']);
     Route::post('/billing/sync-audit-log/{id}', [EasyEBillingController::class, 'syncAuditLog']);

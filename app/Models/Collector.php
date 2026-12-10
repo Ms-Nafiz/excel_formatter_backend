@@ -9,7 +9,7 @@ class Collector extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['name', 'phone', 'status'];
+    protected $fillable = ['name', 'email', 'phone', 'status'];
 
     public function areas()
     {
