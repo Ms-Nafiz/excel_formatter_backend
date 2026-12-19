@@ -5,6 +5,7 @@ use App\Http\Controllers\CollectorManagementController;
 use App\Http\Controllers\CustomerCollectionController;
 use App\Http\Controllers\EasyEBillingController;
 use App\Http\Controllers\ExcelProcessingController;
+use App\Http\Controllers\IntegrationController;
 use App\Http\Controllers\LocationManagementController;
 use Illuminate\Support\Facades\Route;
 
@@ -83,6 +84,11 @@ Route::get('/system/seed-locations', function () {
 // Public Auth Routes
 Route::post('/auth/register', [AuthController::class, 'register']);
 Route::post('/auth/login', [AuthController::class, 'login']);
+
+// Server-to-Server Integration Routes (Protected by X-Integration-Key header)
+Route::prefix('integration')->middleware('integration.key')->group(function () {
+    Route::get('/collector-achievement', [IntegrationController::class, 'collectorAchievement']);
+});
 
 // Protected Routes (Sanctum Authenticated)
 Route::middleware('auth:sanctum')->group(function () {

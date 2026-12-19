@@ -11,6 +11,7 @@ use App\Models\CustomerMonthlyBilling;
 use App\Models\EasyEBillingCollection;
 use App\Models\EasyEBillingCollectorReceive;
 use App\Models\ProcessedFile;
+use App\Services\CollectorAchievementService;
 use App\Services\EasyEBillingService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -788,362 +789,15 @@ class CustomerCollectionController extends Controller
     /**
      * Collector Target vs Collection Achievement Report
      */
-    public function getAchievementReport(Request $request)
+    public function getAchievementReport(Request $request, CollectorAchievementService $achievementService = null)
     {
-        $billingMonth = trim((string)$request->input('billing_month'));
+        $service = $achievementService ?: app(CollectorAchievementService::class);
+        $report = $service->buildReport(
+            (string) $request->input('billing_month'),
+            $request->user()
+        );
 
-        $user = $request->user();
-
-        // Fetch available months from ProcessedFiles, Collections, and CustomerRecords
-        $pfMonths = ProcessedFile::where('status', 'completed')
-            ->whereNotNull('billing_month')
-            ->where('billing_month', '!=', '')
-            ->when($user && !$user->isAdmin(), fn($q) => $q->where('user_id', $user->id))
-            ->distinct()
-            ->pluck('billing_month')
-            ->toArray();
-
-        $colMonths = CustomerCollection::whereNotNull('billing_month')
-            ->where('billing_month', '!=', '')
-            ->distinct()
-            ->pluck('billing_month')
-            ->toArray();
-
-        $recMonths = CustomerMonthlyBilling::whereNotNull('billing_month')
-            ->where('billing_month', '!=', '')
-            ->distinct()
-            ->pluck('billing_month')
-            ->toArray();
-
-        $ebMonths = EasyEBillingCollection::whereNotNull('collection_date')
-            ->selectRaw("DATE_FORMAT(collection_date, '%M %Y') as m")
-            ->distinct()
-            ->pluck('m')
-            ->toArray();
-
-        $availableMonths = array_values(array_unique(array_filter(array_merge($colMonths, $pfMonths, $recMonths, $ebMonths))));
-
-        // Sort months descending by parsed date
-        usort($availableMonths, function ($a, $b) {
-            try {
-                $ta = Carbon::parse("01 " . $a)->timestamp;
-                $tb = Carbon::parse("01 " . $b)->timestamp;
-                return $tb <=> $ta;
-            } catch (\Throwable $e) {
-                return strcasecmp($b, $a);
-            }
-        });
-
-        // If no month selected, pick latest month
-        if (empty($billingMonth)) {
-            $billingMonth = !empty($availableMonths) ? $availableMonths[0] : Carbon::now()->format('F Y');
-        }
-
-        // 1. Resolve active ProcessedFile for the requested billing month to avoid historical multi-upload duplication
-        $fileQuery = ProcessedFile::where('status', 'completed')
-            ->where(function ($q) use ($billingMonth) {
-                $q->where('billing_month', $billingMonth)
-                  ->orWhere('billing_month', 'LIKE', '%' . $billingMonth . '%');
-            });
-
-        if ($user && !$user->isAdmin()) {
-            $fileQuery->where('user_id', $user->id);
-        }
-
-        $latestFile = $fileQuery->latest('id')->first();
-
-        if (!$latestFile) {
-            $latestFile = ProcessedFile::where('status', 'completed')
-                ->where(function ($q) use ($billingMonth) {
-                    $q->where('billing_month', $billingMonth)
-                      ->orWhere('billing_month', 'LIKE', '%' . $billingMonth . '%');
-                })
-                ->latest('id')
-                ->first();
-        }
-
-        $targetQuery = CustomerMonthlyBilling::query();
-        if ($latestFile) {
-            $targetQuery->where('processed_file_id', $latestFile->id);
-        } else {
-            // Fallback to highest processed_file_id containing records for this billing month
-            $latestFileId = CustomerMonthlyBilling::where('billing_month', $billingMonth)->max('processed_file_id');
-            if ($latestFileId) {
-                $targetQuery->where('processed_file_id', $latestFileId);
-            } else {
-                $targetQuery->where('billing_month', $billingMonth);
-            }
-        }
-
-        $targetRecords = $targetQuery
-            ->where(function ($q) {
-                $q->whereNull('status')->orWhere('status', '!=', 'Inactive');
-            })
-            ->select(
-                'collector_name',
-                DB::raw('COUNT(id) as total_customers'),
-                DB::raw('SUM(monthly_rent) as sum_rent'),
-                DB::raw('SUM(previous_dues) as sum_dues'),
-                DB::raw('SUM(actual_bill) as sum_actual_bill'),
-                DB::raw('SUM(fifty_percent) as sum_fifty_percent'),
-                DB::raw('SUM(target) as sum_target')
-            )
-            ->groupBy('collector_name')
-            ->get()
-            ->keyBy(function ($item) {
-                $name = trim((string)$item->collector_name);
-                return empty($name) ? 'Unassigned / Unmapped' : $name;
-            });
-
-        // 2. Fetch Collection Metrics per Collector (EasyEBilling: email match first, then address/area -> assigned collector + legacy CustomerCollection)
-        $attributionCtx = EasyEBillingCollection::buildAttributionContext();
-        $collectorNameToEmail = $attributionCtx['name_to_email'];
-        $canonicalNamesByLower = $attributionCtx['canonical_names'];
-        foreach ($targetRecords->keys() as $tName) {
-            $canonicalNamesByLower[strtolower($tName)] = $tName;
-        }
-
-        $collectionStats = []; // keyed by canonical collector name
-        $addCollectionStat = function (
-            string $rawCollectorName,
-            float $amount,
-            int $receipts,
-            float $cashAmt = 0.0,
-            float $otherAmt = 0.0,
-            ?string $email = null,
-            bool $unmappedEmail = false,
-            float $areaRoutedAmt = 0.0,
-            int $areaRoutedCount = 0
-        ) use (&$collectionStats, $canonicalNamesByLower) {
-            $keyLower = strtolower(trim($rawCollectorName));
-            $displayName = $canonicalNamesByLower[$keyLower] ?? trim($rawCollectorName);
-            if ($displayName === '') {
-                $displayName = 'Unassigned / Unmapped';
-            }
-
-            if (!isset($collectionStats[$displayName])) {
-                $collectionStats[$displayName] = [
-                    'total_receipts' => 0,
-                    'sum_collected' => 0.0,
-                    'cash_collected' => 0.0,
-                    'other_collected' => 0.0,
-                    'area_routed_amount' => 0.0,
-                    'area_routed_count' => 0,
-                    'collector_email' => $email,
-                    'is_unmapped_email' => $unmappedEmail,
-                ];
-            }
-
-            $collectionStats[$displayName]['total_receipts'] += $receipts;
-            $collectionStats[$displayName]['sum_collected'] += $amount;
-            $collectionStats[$displayName]['cash_collected'] += $cashAmt;
-            $collectionStats[$displayName]['other_collected'] += $otherAmt;
-            $collectionStats[$displayName]['area_routed_amount'] += $areaRoutedAmt;
-            $collectionStats[$displayName]['area_routed_count'] += $areaRoutedCount;
-            if ($email && empty($collectionStats[$displayName]['collector_email'])) {
-                $collectionStats[$displayName]['collector_email'] = $email;
-            }
-            if (!$unmappedEmail) {
-                $collectionStats[$displayName]['is_unmapped_email'] = false;
-            }
-        };
-
-        // 2A. EasyEBilling synced collections within the selected month
-        try {
-            $parsedMonth = Carbon::parse("01 " . $billingMonth);
-            $monthStart = $parsedMonth->copy()->startOfMonth()->format('Y-m-d');
-            $monthEnd = $parsedMonth->copy()->endOfMonth()->format('Y-m-d');
-
-            $ebRows = EasyEBillingCollection::whereBetween('collection_date', [$monthStart, $monthEnd])
-                ->select('id', 'collected_by', 'area_name', 'address', 'amount', 'method')
-                ->get();
-
-            foreach ($ebRows as $ebRow) {
-                $resolved = EasyEBillingCollection::resolveCollectorForRow($ebRow, $attributionCtx);
-                $amt = (float)$ebRow->amount;
-                $isCash = strcasecmp((string)($ebRow->method ?: 'CASH'), 'CASH') === 0;
-                $isAreaRouted = ($resolved['match_type'] === 'area');
-
-                $addCollectionStat(
-                    $resolved['collector_name'],
-                    $amt,
-                    1,
-                    $isCash ? $amt : 0.0,
-                    $isCash ? 0.0 : $amt,
-                    $resolved['collector_email'],
-                    $resolved['is_unmapped'],
-                    $isAreaRouted ? $amt : 0.0,
-                    $isAreaRouted ? 1 : 0
-                );
-            }
-        } catch (\Throwable $e) {
-            // Non-parseable custom billing_month strings fall back to CustomerCollection matching only
-        }
-
-        // 2B. Legacy Excel uploaded CustomerCollection records for this billing month
-        $legacyRows = CustomerCollection::where('billing_month', $billingMonth)
-            ->select(
-                'collector_name',
-                DB::raw('COUNT(id) as total_receipts'),
-                DB::raw('SUM(amount_paid) as sum_collected'),
-                DB::raw("SUM(CASE WHEN UPPER(COALESCE(payment_method, 'Cash')) = 'CASH' THEN amount_paid ELSE 0 END) as cash_collected"),
-                DB::raw("SUM(CASE WHEN UPPER(COALESCE(payment_method, 'Cash')) != 'CASH' THEN amount_paid ELSE 0 END) as other_collected")
-            )
-            ->groupBy('collector_name')
-            ->get();
-
-        foreach ($legacyRows as $legRow) {
-            $rawName = trim((string)$legRow->collector_name);
-            $name = empty($rawName) ? 'Unassigned / Unmapped' : $rawName;
-            $mappedEmail = $collectorNameToEmail[strtolower($name)] ?? null;
-            $addCollectionStat(
-                $name,
-                (float)$legRow->sum_collected,
-                (int)$legRow->total_receipts,
-                (float)$legRow->cash_collected,
-                (float)$legRow->other_collected,
-                $mappedEmail,
-                false
-            );
-        }
-
-        // 3. Merge all unique collectors
-        $allCollectors = array_unique(array_merge(
-            $targetRecords->keys()->toArray(),
-            array_keys($collectionStats)
-        ));
-
-        // Sort alphabetically but put 'Unassigned' at end
-        usort($allCollectors, function ($a, $b) {
-            if (Str::contains(strtolower($a), 'unassigned')) return 1;
-            if (Str::contains(strtolower($b), 'unassigned')) return -1;
-            return strcasecmp($a, $b);
-        });
-
-        $collectorBreakdown = [];
-        $grandTarget = 0.0;
-        $grandCollected = 0.0;
-        $grandCustomers = 0;
-        $grandReceipts = 0;
-
-        foreach ($allCollectors as $name) {
-            $tObj = $targetRecords->get($name);
-            $cObj = $collectionStats[$name] ?? null;
-
-            $target = $tObj ? (float)$tObj->sum_target : 0.0;
-            $actualBill = $tObj ? (float)$tObj->sum_actual_bill : 0.0;
-            $duesHalf = $tObj ? (float)$tObj->sum_fifty_percent : 0.0;
-            $collected = $cObj ? (float)$cObj['sum_collected'] : 0.0;
-            $cashCollected = $cObj ? (float)$cObj['cash_collected'] : 0.0;
-            $otherCollected = $cObj ? (float)$cObj['other_collected'] : 0.0;
-            $areaRoutedAmount = $cObj ? (float)$cObj['area_routed_amount'] : 0.0;
-            $areaRoutedCount = $cObj ? (int)$cObj['area_routed_count'] : 0;
-            $custCount = $tObj ? (int)$tObj->total_customers : 0;
-            $recCount = $cObj ? (int)$cObj['total_receipts'] : 0;
-            $mappedEmail = $cObj['collector_email'] ?? ($collectorNameToEmail[strtolower($name)] ?? null);
-            $isUnmappedEmail = $cObj ? (bool)$cObj['is_unmapped_email'] : false;
-
-            $achievedPct = ($target > 0)
-                ? round(($collected / $target) * 100, 2)
-                : ($collected > 0 ? 100.0 : 0.0);
-
-            $remaining = max(0.0, $target - $collected);
-            $surplus = max(0.0, $collected - $target);
-
-            // Performance Status classification
-            $status = 'Needs Attention';
-            $statusLabel = 'মনোযোগ প্রয়োজন (<৪০%)';
-            if ($achievedPct >= 100.0) {
-                $status = 'Achieved';
-                $statusLabel = 'অর্জিত (≥১০০%)';
-            } elseif ($achievedPct >= 70.0) {
-                $status = 'On Track';
-                $statusLabel = 'সন্তোষজনক (৭০-৯৯%)';
-            } elseif ($achievedPct >= 40.0) {
-                $status = 'In Progress';
-                $statusLabel = 'চলমান (৪০-৬৯%)';
-            }
-
-            $collectorBreakdown[] = [
-                'collector_name' => $name,
-                'collector_email' => $mappedEmail,
-                'is_unmapped_email' => $isUnmappedEmail,
-                'target_amount' => $target,
-                'assigned_target' => $target,
-                'target_actual_bill' => $actualBill,
-                'target_dues_component' => $duesHalf,
-                'collected_amount' => round($collected, 2),
-                'total_collected' => round($collected, 2),
-                'cash_collected' => round($cashCollected, 2),
-                'other_collected' => round($otherCollected, 2),
-                'area_routed_amount' => round($areaRoutedAmount, 2),
-                'area_routed_count' => $areaRoutedCount,
-                'achievement_percentage' => $achievedPct,
-                'achievement_rate' => $achievedPct,
-                'remaining_amount' => round($remaining, 2),
-                'surplus_amount' => round($surplus, 2),
-                'customer_count' => $custCount,
-                'receipt_count' => $recCount,
-                'status' => $status,
-                'status_label' => $statusLabel,
-                'has_target_data' => ($tObj !== null),
-                'has_collection_data' => ($cObj !== null),
-            ];
-
-            $grandTarget += $target;
-            $grandCollected += $collected;
-            $grandCustomers += $custCount;
-            $grandReceipts += $recCount;
-        }
-
-        $grandPercentage = ($grandTarget > 0)
-            ? round(($grandCollected / $grandTarget) * 100, 2)
-            : ($grandCollected > 0 ? 100.0 : 0.0);
-
-        $grandRemaining = max(0.0, $grandTarget - $grandCollected);
-        $grandSurplus = max(0.0, $grandCollected - $grandTarget);
-
-        // Find top performer
-        $topPerformer = null;
-        if (!empty($collectorBreakdown)) {
-            $sortedByCol = $collectorBreakdown;
-            usort($sortedByCol, fn($a, $b) => $b['collected_amount'] <=> $a['collected_amount']);
-            if (!empty($sortedByCol) && $sortedByCol[0]['collected_amount'] > 0) {
-                $topPerformer = [
-                    'name' => $sortedByCol[0]['collector_name'],
-                    'collector_name' => $sortedByCol[0]['collector_name'],
-                    'achievement_rate' => $sortedByCol[0]['achievement_rate'],
-                    'achievement_percentage' => $sortedByCol[0]['achievement_percentage'],
-                    'collected' => $sortedByCol[0]['collected_amount'],
-                    'collected_amount' => $sortedByCol[0]['collected_amount'],
-                    'target' => $sortedByCol[0]['target_amount'],
-                    'target_amount' => $sortedByCol[0]['target_amount'],
-                ];
-            }
-        }
-
-        return response()->json([
-            'success' => true,
-            'billing_month' => $billingMonth,
-            'selected_month' => $billingMonth,
-            'available_months' => $availableMonths,
-            'summary' => [
-                'total_target' => round($grandTarget, 2),
-                'total_collected' => round($grandCollected, 2),
-                'achievement_percentage' => $grandPercentage,
-                'overall_achievement_rate' => $grandPercentage,
-                'remaining_amount' => round($grandRemaining, 2),
-                'total_remaining' => round($grandRemaining, 2),
-                'surplus_amount' => round($grandSurplus, 2),
-                'total_customers' => $grandCustomers,
-                'total_receipts' => $grandReceipts,
-                'total_collections_count' => $grandReceipts,
-                'total_collectors' => count($collectorBreakdown),
-                'top_performer' => $topPerformer,
-            ],
-            'collectors' => $collectorBreakdown,
-            'data' => $collectorBreakdown,
-        ], 200);
+        return response()->json($report, 200);
     }
 
     /**
@@ -1309,62 +963,78 @@ class CustomerCollectionController extends Controller
             $records = $fetched['records'] ?? [];
             $insertedCount = 0;
             $updatedCount = 0;
+            $deletedCount = 0;
             $now = Carbon::now();
 
-            if (!empty($records)) {
-                $ebIds = array_values(array_unique(array_filter(array_column($records, 'easyebilling_id'))));
-                $existingIds = [];
-                foreach (array_chunk($ebIds, 500) as $chunk) {
-                    $found = EasyEBillingCollection::whereIn('easyebilling_id', $chunk)
-                        ->pluck('id', 'easyebilling_id')
-                        ->toArray();
-                    $existingIds = $existingIds + $found;
+            $ebIds = !empty($records)
+                ? array_values(array_unique(array_filter(array_column($records, 'easyebilling_id'))))
+                : [];
+            $ebIdSet = array_flip($ebIds);
+
+            $existingIds = [];
+            foreach (array_chunk($ebIds, 500) as $chunk) {
+                $found = EasyEBillingCollection::whereIn('easyebilling_id', $chunk)
+                    ->pluck('id', 'easyebilling_id')
+                    ->toArray();
+                $existingIds = $existingIds + $found;
+            }
+
+            $toInsert = [];
+            $toUpdate = [];
+
+            foreach ($records as $rec) {
+                $ebId = $rec['easyebilling_id'];
+                if (isset($existingIds[$ebId])) {
+                    $toUpdate[] = $rec;
+                } else {
+                    $toInsert[] = array_merge($rec, [
+                        'method' => 'CASH',
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]);
+                }
+            }
+
+            $localRowsInRange = EasyEBillingCollection::whereBetween('collection_date', [$fromYmd, $toYmd])
+                ->get(['id', 'easyebilling_id']);
+            $staleRowIds = [];
+            foreach ($localRowsInRange as $lr) {
+                if (!isset($ebIdSet[$lr->easyebilling_id])) {
+                    $staleRowIds[] = $lr->id;
+                }
+            }
+
+            DB::transaction(function () use ($toInsert, $toUpdate, $staleRowIds, $now, &$insertedCount, &$updatedCount, &$deletedCount) {
+                foreach (array_chunk($toInsert, 500) as $chunk) {
+                    EasyEBillingCollection::insert($chunk);
+                    $insertedCount += count($chunk);
                 }
 
-                $toInsert = [];
-                $toUpdate = [];
-
-                foreach ($records as $rec) {
-                    $ebId = $rec['easyebilling_id'];
-                    if (isset($existingIds[$ebId])) {
-                        $toUpdate[] = $rec;
-                    } else {
-                        $toInsert[] = array_merge($rec, [
-                            'method' => 'CASH',
-                            'created_at' => $now,
+                foreach ($toUpdate as $rec) {
+                    EasyEBillingCollection::where('easyebilling_id', $rec['easyebilling_id'])
+                        ->update([
+                            'customer_id' => $rec['customer_id'],
+                            'customer_name' => $rec['customer_name'],
+                            'address' => $rec['address'],
+                            'area_name' => $rec['area_name'],
+                            'collected_date_label' => $rec['collected_date_label'],
+                            'collected_at' => $rec['collected_at'],
+                            'collection_date' => $rec['collection_date'],
+                            'amount' => $rec['amount'],
+                            'collected_by' => $rec['collected_by'],
+                            'cas' => $rec['cas'],
+                            'box' => $rec['box'],
+                            'inv_no' => $rec['inv_no'],
+                            'unique_code' => $rec['unique_code'],
                             'updated_at' => $now,
                         ]);
-                    }
+                    $updatedCount++;
                 }
 
-                DB::transaction(function () use ($toInsert, $toUpdate, $now, &$insertedCount, &$updatedCount) {
-                    foreach (array_chunk($toInsert, 500) as $chunk) {
-                        EasyEBillingCollection::insert($chunk);
-                        $insertedCount += count($chunk);
-                    }
-
-                    foreach ($toUpdate as $rec) {
-                        EasyEBillingCollection::where('easyebilling_id', $rec['easyebilling_id'])
-                            ->update([
-                                'customer_id' => $rec['customer_id'],
-                                'customer_name' => $rec['customer_name'],
-                                'address' => $rec['address'],
-                                'area_name' => $rec['area_name'],
-                                'collected_date_label' => $rec['collected_date_label'],
-                                'collected_at' => $rec['collected_at'],
-                                'collection_date' => $rec['collection_date'],
-                                'amount' => $rec['amount'],
-                                'collected_by' => $rec['collected_by'],
-                                'cas' => $rec['cas'],
-                                'box' => $rec['box'],
-                                'inv_no' => $rec['inv_no'],
-                                'unique_code' => $rec['unique_code'],
-                                'updated_at' => $now,
-                            ]);
-                        $updatedCount++;
-                    }
-                });
-            }
+                foreach (array_chunk($staleRowIds, 500) as $chunk) {
+                    $deletedCount += EasyEBillingCollection::whereIn('id', $chunk)->delete();
+                }
+            });
 
             $payload = $this->buildEasyebillingPayload(
                 $fromYmd,
@@ -1374,15 +1044,17 @@ class CustomerCollectionController extends Controller
                 $request->input('search')
             );
 
+            $removedPart = $deletedCount > 0 ? ", {$deletedCount} removed" : '';
             return response()->json(array_merge([
                 'success' => true,
                 'message' => count($records) > 0
-                    ? "Synced " . count($records) . " collections from EasyEBilling ({$insertedCount} new, {$updatedCount} updated)."
-                    : "No collection records found on EasyEBilling for {$fromYmd} to {$toYmd}.",
+                    ? "Synced " . count($records) . " collections from EasyEBilling ({$insertedCount} new, {$updatedCount} updated{$removedPart})."
+                    : "No collection records found on EasyEBilling for {$fromYmd} to {$toYmd}" . ($deletedCount > 0 ? " ({$deletedCount} stale removed)." : "."),
                 'sync_stats' => [
                     'fetched' => count($records),
                     'inserted' => $insertedCount,
                     'updated' => $updatedCount,
+                    'deleted' => $deletedCount,
                     'reported_total_collection' => $fetched['total_collection'] ?? 0,
                 ],
             ], $payload), 200);
@@ -1649,14 +1321,28 @@ class CustomerCollectionController extends Controller
         $methodTotals = [];
         $collectorsSet = [];
         $methodsSet = [];
+        $periodDigitalAmount = 0.0;
+        $periodDigitalCount = 0;
+        $periodAnalogAmount = 0.0;
+        $periodAnalogCount = 0;
 
         foreach ($allRecords as $rec) {
             $cBy = trim((string)$rec->collected_by) ?: 'Unassigned';
             $mName = trim((string)$rec->method) ?: 'CASH';
             $amt = (float)$rec->amount;
+            $isDigital = stripos((string)$rec->address, 'digital') !== false;
+            $rec->setAttribute('connection_type', $isDigital ? 'Digital' : 'Analog');
 
             $collectorsSet[$cBy] = true;
             $methodsSet[$mName] = true;
+
+            if ($isDigital) {
+                $periodDigitalAmount += $amt;
+                $periodDigitalCount++;
+            } else {
+                $periodAnalogAmount += $amt;
+                $periodAnalogCount++;
+            }
 
             if (!isset($methodTotals[$mName])) {
                 $methodTotals[$mName] = ['method' => $mName, 'count' => 0, 'total_amount' => 0.0];
@@ -1673,12 +1359,24 @@ class CustomerCollectionController extends Controller
                     'cash_count' => 0,
                     'other_amount' => 0.0,
                     'other_count' => 0,
+                    'digital_amount' => 0.0,
+                    'digital_count' => 0,
+                    'analog_amount' => 0.0,
+                    'analog_count' => 0,
                     'methods' => [],
                 ];
             }
 
             $collectorGroups[$cBy]['receipts_count']++;
             $collectorGroups[$cBy]['total_amount'] += $amt;
+
+            if ($isDigital) {
+                $collectorGroups[$cBy]['digital_amount'] += $amt;
+                $collectorGroups[$cBy]['digital_count']++;
+            } else {
+                $collectorGroups[$cBy]['analog_amount'] += $amt;
+                $collectorGroups[$cBy]['analog_count']++;
+            }
 
             if (strcasecmp($mName, 'CASH') === 0) {
                 $collectorGroups[$cBy]['cash_amount'] += $amt;
@@ -1721,6 +1419,117 @@ class CustomerCollectionController extends Controller
             $subRangeReceivedTotals[$cKey] = ($subRangeReceivedTotals[$cKey] ?? 0.0) + (float)$rcv->received_cash;
         }
 
+        $monthCarbon = Carbon::parse($toYmd);
+        $monthStart = $monthCarbon->copy()->startOfMonth()->format('Y-m-d');
+        $monthEnd = $monthCarbon->copy()->endOfMonth()->format('Y-m-d');
+        $monthLabel = $monthCarbon->format('F Y');
+
+        $monthRecords = EasyEBillingCollection::whereBetween('collection_date', [$monthStart, $monthEnd])
+            ->get(['collection_date', 'collected_by', 'amount', 'method', 'address']);
+
+        $monthTotalAmount = 0.0;
+        $monthTotalCash = 0.0;
+        $monthTotalOther = 0.0;
+        $monthDigitalAmount = 0.0;
+        $monthDigitalCount = 0;
+        $monthAnalogAmount = 0.0;
+        $monthAnalogCount = 0;
+        $monthMethodTotals = [];
+        $monthCollectorTotals = [];
+        $monthDatesSet = [];
+
+        foreach ($monthRecords as $mRec) {
+            $mAmt = (float)$mRec->amount;
+            $mMethod = trim((string)$mRec->method) ?: 'CASH';
+            $mBy = trim((string)$mRec->collected_by) ?: 'Unassigned';
+            $mDate = $mRec->collection_date ? $mRec->collection_date->format('Y-m-d') : null;
+            $mIsDigital = stripos((string)$mRec->address, 'digital') !== false;
+
+            if ($mDate) {
+                $monthDatesSet[$mDate] = true;
+            }
+
+            $monthTotalAmount += $mAmt;
+            if ($mIsDigital) {
+                $monthDigitalAmount += $mAmt;
+                $monthDigitalCount++;
+            } else {
+                $monthAnalogAmount += $mAmt;
+                $monthAnalogCount++;
+            }
+
+            if (strcasecmp($mMethod, 'CASH') === 0) {
+                $monthTotalCash += $mAmt;
+            } else {
+                $monthTotalOther += $mAmt;
+            }
+
+            if (!isset($monthMethodTotals[$mMethod])) {
+                $monthMethodTotals[$mMethod] = ['method' => $mMethod, 'count' => 0, 'total_amount' => 0.0];
+            }
+            $monthMethodTotals[$mMethod]['count']++;
+            $monthMethodTotals[$mMethod]['total_amount'] += $mAmt;
+
+            if (!isset($monthCollectorTotals[$mBy])) {
+                $mappedC = $collectorByEmail->get(strtolower($mBy));
+                $monthCollectorTotals[$mBy] = [
+                    'collected_by' => $mBy,
+                    'collector_name' => $mappedC ? $mappedC->name : null,
+                    'receipts_count' => 0,
+                    'cash_amount' => 0.0,
+                    'other_amount' => 0.0,
+                    'total_amount' => 0.0,
+                ];
+            }
+            $monthCollectorTotals[$mBy]['receipts_count']++;
+            $monthCollectorTotals[$mBy]['total_amount'] += $mAmt;
+            if (strcasecmp($mMethod, 'CASH') === 0) {
+                $monthCollectorTotals[$mBy]['cash_amount'] += $mAmt;
+            } else {
+                $monthCollectorTotals[$mBy]['other_amount'] += $mAmt;
+            }
+        }
+
+        $monthMethodStats = array_values($monthMethodTotals);
+        usort($monthMethodStats, fn($a, $b) => $b['total_amount'] <=> $a['total_amount']);
+
+        $monthCollectorSummary = array_values($monthCollectorTotals);
+        foreach ($monthCollectorSummary as &$mcs) {
+            $mcs['cash_amount'] = round($mcs['cash_amount'], 2);
+            $mcs['other_amount'] = round($mcs['other_amount'], 2);
+            $mcs['total_amount'] = round($mcs['total_amount'], 2);
+        }
+        unset($mcs);
+        usort($monthCollectorSummary, fn($a, $b) => $b['total_amount'] <=> $a['total_amount']);
+
+        $monthDatesList = array_keys($monthDatesSet);
+        sort($monthDatesList);
+        $monthReceivedCash = round((float)EasyEBillingCollectorReceive::whereDate('from_date', '>=', $monthStart)
+            ->whereDate('to_date', '<=', $monthEnd)
+            ->sum('received_cash'), 2);
+
+        $monthSummary = [
+            'month_label' => $monthLabel,
+            'month_start' => $monthStart,
+            'month_end' => $monthEnd,
+            'spans_multiple_months' => (Carbon::parse($fromYmd)->format('Y-m') !== $monthCarbon->format('Y-m')),
+            'total_amount' => round($monthTotalAmount, 2),
+            'total_count' => $monthRecords->count(),
+            'total_cash' => round($monthTotalCash, 2),
+            'total_other' => round($monthTotalOther, 2),
+            'digital_amount' => round($monthDigitalAmount, 2),
+            'digital_count' => $monthDigitalCount,
+            'analog_amount' => round($monthAnalogAmount, 2),
+            'analog_count' => $monthAnalogCount,
+            'total_received_cash' => $monthReceivedCash,
+            'pending_cash' => round(max(0.0, $monthTotalCash - $monthReceivedCash), 2),
+            'synced_days_count' => count($monthDatesList),
+            'min_date' => !empty($monthDatesList) ? $monthDatesList[0] : null,
+            'max_date' => !empty($monthDatesList) ? $monthDatesList[count($monthDatesList) - 1] : null,
+            'method_stats' => $monthMethodStats,
+            'collector_summary' => $monthCollectorSummary,
+        ];
+
         $summaryByCollector = [];
         $totalCashAll = 0.0;
         $totalOtherAll = 0.0;
@@ -1730,6 +1539,8 @@ class CustomerCollectionController extends Controller
             $group['total_amount'] = round($group['total_amount'], 2);
             $group['cash_amount'] = round($group['cash_amount'], 2);
             $group['other_amount'] = round($group['other_amount'], 2);
+            $group['digital_amount'] = round($group['digital_amount'], 2);
+            $group['analog_amount'] = round($group['analog_amount'], 2);
             $group['share_percent'] = $totalAmount > 0
                 ? round(($group['total_amount'] / $totalAmount) * 100, 2)
                 : 0.0;
@@ -1742,6 +1553,10 @@ class CustomerCollectionController extends Controller
             $mappedCollector = $collectorByEmail->get(strtolower($cKey));
             $group['collector_id'] = $mappedCollector ? $mappedCollector->id : null;
             $group['collector_name'] = $mappedCollector ? $mappedCollector->name : null;
+
+            $mCol = $monthCollectorTotals[$cKey] ?? null;
+            $group['month_total_amount'] = $mCol ? round($mCol['total_amount'], 2) : 0.0;
+            $group['month_receipts_count'] = $mCol ? (int)$mCol['receipts_count'] : 0;
 
             $exactRcv = $exactReceives[$cKey] ?? null;
             if ($exactRcv) {
@@ -1841,6 +1656,10 @@ class CustomerCollectionController extends Controller
                 'total_count' => $totalCount,
                 'total_cash' => round($totalCashAll, 2),
                 'total_other' => round($totalOtherAll, 2),
+                'digital_amount' => round($periodDigitalAmount, 2),
+                'digital_count' => $periodDigitalCount,
+                'analog_amount' => round($periodAnalogAmount, 2),
+                'analog_count' => $periodAnalogCount,
                 'total_received_cash' => round($totalReceivedCashAll, 2),
                 'pending_cash' => round(max(0.0, $totalCashAll - $totalReceivedCashAll), 2),
                 'filtered_amount' => round((float)$filtered->sum('amount'), 2),
@@ -1848,6 +1667,7 @@ class CustomerCollectionController extends Controller
                 'unique_collectors' => count($summaryByCollector),
                 'method_stats' => $methodStats,
             ],
+            'month_summary' => $monthSummary,
         ];
     }
 

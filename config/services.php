@@ -37,4 +37,8 @@ return [
         'password' => env('EASYE_BILLING_PASSWORD'),
     ],
 
+    'integration' => [
+        'api_key' => env('INTEGRATION_API_KEY'),
+    ],
+
 ];
