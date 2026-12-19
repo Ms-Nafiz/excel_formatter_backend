@@ -305,12 +305,12 @@ class CollectorAchievementService
             if ($achievedPct >= 100.0) {
                 $status = 'Achieved';
                 $statusLabel = 'অর্জিত (≥১০০%)';
-            } elseif ($achievedPct >= 70.0) {
+            } elseif ($achievedPct >= 95.0) {
                 $status = 'On Track';
-                $statusLabel = 'সন্তোষজনক (৭০-৯৯%)';
+                $statusLabel = 'সন্তোষজনক (৯৫-৯৯%)';
             } elseif ($achievedPct >= 40.0) {
                 $status = 'In Progress';
-                $statusLabel = 'চলমান (৪০-৬৯%)';
+                $statusLabel = 'চলমান (৪০-৯৪%)';
             }
 
             $collectorBreakdown[] = [
